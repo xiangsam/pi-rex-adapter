@@ -51,12 +51,12 @@ export function softBlue(theme, text) {
   return theme?.style ? theme.style(text, { fg: { kind: 'rgb', r: 126, g: 152, b: 173 } })
     : theme?.fg ? theme.fg('muted', text) : text;
 }
-export function overviewLines(rows, width, theme, language = 'en') {
+export function overviewLines(rows, width, theme, language = 'en', { showCommand = true } = {}) {
   const active = activeOverviewRows(rows);
   if (!active.length || width <= 0) return [];
   const color = (token, text) => theme?.fg ? theme.fg(token, text) : text;
   const rule = softBlue(theme, '─'.repeat(width));
-  const title = fit(`${t(language, 'title')} · ${active.length}  /rex-tasks`, width);
+  const title = fit(`${t(language, 'title')} · ${active.length}${showCommand ? '  /rex-tasks' : ''}`, width);
   const lines = [rule, softBlue(theme, title)];
   for (const row of active.slice(0, 6)) {
     const status = t(language, row.taskState);
@@ -64,13 +64,13 @@ export function overviewLines(rows, width, theme, language = 'en') {
     const line = fit(`- ${kinds[row.kind] || row.kind} · ${plain(row.name)} · ${status}${summary ? ` — ${summary}` : ''}`, width);
     lines.push(color('muted', line));
   }
-  if (active.length > 6) lines.push(color('dim', fit(t(language, 'more', { count: active.length - 6 }), width)));
+  if (active.length > 6) lines.push(color('dim', fit(t(language, showCommand ? 'more' : 'moreNoCommand', { count: active.length - 6 }), width)));
   lines.push(rule);
   return lines;
 }
-export function showOverview(ctx, rows, enabled, language = 'en') {
+export function showOverview(ctx, rows, enabled, language = 'en', options = {}) {
   if (!ctx?.hasUI) return;
   ctx.ui.setWidget('rex-tasks', enabled && activeOverviewRows(rows).length ? (_tui, theme) => ({
-    render: width => overviewLines(rows, width, theme, language), invalidate() {},
+    render: width => overviewLines(rows, width, theme, language, options), invalidate() {},
   }) : undefined, { placement: 'aboveEditor' });
 }

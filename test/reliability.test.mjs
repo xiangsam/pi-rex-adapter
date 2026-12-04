@@ -55,7 +55,7 @@ function overlays(h, scripts, screens = []) {
   };
 }
 
-test('unused session has no task directory, watcher, timer-driven UI or direct tools outside Rex', async t => {
+test('unused session outside Rex/Tern registers no tools or commands and starts no directory, watcher or UI', async t => {
   const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'];
   const previous = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
@@ -64,6 +64,8 @@ test('unused session has no task directory, watcher, timer-driven UI or direct t
   });
   const before = process.getActiveResourcesInfo().filter(x => x === 'FSEventWrap').length;
   const h = await fixture(t);
+  assert.deepEqual(Object.keys(h.tools), []);
+  assert.deepEqual(Object.keys(h.commands), []);
   await h.events.session_start({}, h.ctx);
   const updates = h.updates.length;
   for (let i = 0; i < 20; i++) assert.equal(h.boundary(), undefined);
@@ -71,7 +73,64 @@ test('unused session has no task directory, watcher, timer-driven UI or direct t
   await assert.rejects(stat(h.root), { code: 'ENOENT' });
   assert.equal(h.updates.length, updates);
   assert.equal(process.getActiveResourcesInfo().filter(x => x === 'FSEventWrap').length, before);
-  assert.ok(Object.values(h.tools).every(tool => tool.exposure === 'deferred' && !tool.promptGuidelines));
+  assert.deepEqual(Object.keys(h.tools), []);
+  assert.deepEqual(Object.keys(h.commands), []);
+});
+
+test('outside Rex/Tern, resumed session with history delivers results and dynamically loads read-only tools, hiding them on clean sessions', async t => {
+  const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'];
+  const previous = keys.map(key => process.env[key]);
+  for (const key of keys) delete process.env[key];
+  t.after(() => {
+    for (const [i, key] of keys.entries()) if (previous[i] !== undefined) process.env[key] = previous[i];
+  });
+  let sessionId = 'clean-1';
+  const h = await fixture(t, { inspect: async () => ({ window: 'w1' }) }, ['read', 'bash', 'tool_search']);
+  h.ctx.sessionManager.getSessionId = () => sessionId;
+  assert.deepEqual(Object.keys(h.tools), []);
+  assert.deepEqual(Object.keys(h.commands), []);
+
+  // Clean session: still zero tools registered.
+  await h.events.session_start({}, h.ctx);
+  assert.deepEqual(Object.keys(h.tools), []);
+  assert.deepEqual(Object.keys(h.commands), []);
+
+  // Resumed session with a completed agent handoff and a running shell job.
+  sessionId = 'resumed-rex';
+  const resumedRoot = join(h.dir, 'rex-adapter', sessionId);
+  const agent = await prepareRun(resumedRoot, { kind: 'agent', name: 'review', task: 'check', block: 'b1', rexSession: 's1' }, '');
+  await atomicJson(join(agent.dir, 'activity.json'), { task: 'completed', process: 'idle' });
+  await atomicJson(join(agent.dir, 'result.json'), { text: 'Agent done', status: 'completed', sequence: 1 });
+  await atomicJson(join(agent.dir, 'turn-1.json'), { text: 'Agent done', status: 'completed', sequence: 1 });
+  const shell = await prepareRun(resumedRoot, { kind: 'shell', name: 'build', task: 'npm test', block: 'b2', rexSession: 's1' }, '');
+  await writeFile(join(shell.dir, 'output.log'), 'running tests\n');
+
+  await h.events.session_start({}, h.ctx);
+  // Only read-only rex_tasks and bg_logs are dynamically loaded; no launch/control tools or slash commands.
+  assert.deepEqual(Object.keys(h.tools).sort(), ['bg_logs', 'rex_tasks']);
+  assert.equal(h.tools.rex_tasks.exposure, 'deferred');
+  assert.equal(h.tools.bg_logs.exposure, 'deferred');
+  assert.deepEqual(Object.keys(h.commands), []);
+  // Delivery works automatically and omits rex_finish guidance outside Rex/Tern.
+  const batch = h.boundary();
+  assert.ok(batch?.entries?.length === 1);
+  assert.match(batch.entries[0].content, /Agent done/);
+  assert.doesNotMatch(batch.entries[0].content, /rex_finish/);
+  // Read-only tools work on the resumed session.
+  assert.equal((await h.call('rex_tasks', { id: agent.id })).details[0].name, 'review');
+  assert.equal((await h.call('bg_logs', { id: shell.id })).details.output, 'running tests\n');
+
+  // Switching to a clean session hides the previously registered read-only tools.
+  sessionId = 'clean-2';
+  await h.events.session_start({}, h.ctx);
+  assert.equal(h.tools.rex_tasks.exposure, 'hidden');
+  assert.equal(h.tools.bg_logs.exposure, 'hidden');
+
+  // Switching back to the resumed session restores them.
+  sessionId = 'resumed-rex';
+  await h.events.session_start({}, h.ctx);
+  assert.equal(h.tools.rex_tasks.exposure, 'deferred');
+  assert.equal(h.tools.bg_logs.exposure, 'deferred');
 });
 
 test('Rex exposes only subagent, bg_run and rex_finish directly with prompt guidance; btw and controls stay deferred', async t => {
@@ -256,6 +315,7 @@ test('unknown task exposes recovery instead of impossible controls; only explici
 });
 
 test('details and operation errors return to the selected task menu and list position', async t => {
+  inRex(t);
   const h = await fixture(t, { control: async () => { throw new Error('offline'); } });
   const run = await prepareRun(h.root, { kind: 'agent', name: 'review', task: 'task', block: 'block' }, '');
   await atomicJson(join(run.dir, 'activity.json'), { task: 'completed', process: 'idle' });
@@ -270,6 +330,7 @@ test('details and operation errors return to the selected task menu and list pos
 });
 
 test('close reports and persists the derived outcome, including repeat closes of older records', async t => {
+  inRex(t);
   let closes = 0;
   const h = await fixture(t, { control: async run => {
     closes++;
@@ -298,6 +359,7 @@ test('close reports and persists the derived outcome, including repeat closes of
 });
 
 test('missing logs are a normal result; empty logs and real filesystem errors stay distinct', async t => {
+  inRex(t);
   const h = await fixture(t);
   await h.events.session_start({}, h.ctx);
   for (const kind of ['agent', 'btw', 'shell']) {
@@ -317,6 +379,7 @@ test('missing logs are a normal result; empty logs and real filesystem errors st
 });
 
 test('task queries accept an optional owned ID and inspect only that task', async t => {
+  inRex(t);
   const inspected = [];
   const h = await fixture(t, { inspect: async run => { inspected.push(run.id); return { window: 'window' }; } });
   await h.events.session_start({}, h.ctx);
@@ -333,6 +396,7 @@ test('task queries accept an optional owned ID and inspect only that task', asyn
 });
 
 test('finish explains failed and interrupted outcomes without silently closing them', async t => {
+  inRex(t);
   let closes = 0;
   const h = await fixture(t, { control: async () => { closes++; } });
   await h.events.session_start({}, h.ctx);
@@ -351,6 +415,7 @@ test('finish explains failed and interrupted outcomes without silently closing t
 });
 
 test('repeated task-manager commands share one panel and a later invocation can reopen it', async t => {
+  inRex(t);
   const h = await fixture(t);
   await h.events.session_start({}, h.ctx);
   const overlays = [];

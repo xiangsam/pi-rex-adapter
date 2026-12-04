@@ -143,7 +143,7 @@ BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可
 | `rex_tasks` | 可选 `id` 精确查询所属任务，省略则列出全部，始终返回数组；包含任务、进程、block 状态和实际 window，检查失败显示 unverified 与原因 |
 | `rex_control` | `id,action`；`focus`、`interrupt`、`close` |
 
-在 Rex 中仅 `subagent`、`bg_run` 与 `rex_finish` 默认直接暴露给模型，并通过 Pi 的 `promptSnippet` / `promptGuidelines` 写入精简提示（明确引导长耗时、需长 timeout 或后台化的命令改用 `bg_run` 而非 `bash`）。`btw` 与低频诊断/日志/控制工具使用 Pi 的 deferred 按需发现机制；没有启用 `tool_search` 或 `codemode` 的配置，在有待处理任务时才直接暴露必要控制工具。非 Rex 且没有所属任务的会话不增加默认工具声明或系统提示规则，不修改 Pi 原生工具。
+在 Rex 或 Tern 中仅 `subagent`、`bg_run` 与 `rex_finish` 默认直接暴露给模型，并通过 Pi 的 `promptSnippet` / `promptGuidelines` 写入精简提示（明确引导长耗时、需长 timeout 或后台化的命令改用 `bg_run` 而非 `bash`）。`btw` 与低频诊断/日志/控制工具使用 Pi 的 deferred 按需发现机制；没有启用 `tool_search` 或 `codemode` 的配置，在有待处理任务时才直接暴露必要控制工具。在非 Rex/Tern 终端启动时，不注册任何工具或斜杠命令；如果恢复了带有历史 Rex/Tern 任务记录的会话，未送达的结果仍会自动回传，并仅按需动态加载只读的 `rex_tasks` 与 `bg_logs`（切回普通会话后自动以 `exposure: "hidden"` 隐藏）。不修改 Pi 原生工具。
 
 `fork:false` 不传父上下文。`interrupt` 对 Pi 发送 Escape，仅中断当前 turn；子 agent 与 BTW 均保持交互会话。停止 shell 用 `bg_kill` 或 `close`。控制操作只接受本父 session 登记的完整任务 UUID，不接受任意 Rex block ID。
 

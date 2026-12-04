@@ -8,6 +8,10 @@ import { prepareRun, atomicJson, readJson } from '../src/core.mjs';
 import { overviewLines, fit, orderRows, activeOverviewRows } from '../src/overview.mjs';
 
 async function fixture(t, control) {
+  const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'];
+  const previous = keys.map(k => process.env[k]);
+  delete process.env.TERN_PANE; delete process.env.TERM_PROGRAM;
+  process.env.REX_SESSION = 'rex'; process.env.REX_BLOCK = 'parent';
   const dir = await mkdtemp(join(tmpdir(), 'rex-overview-'));
   const events = {}, commands = {}, tools = {}, entries = [], widgets = [], messages = [], calls = [];
   const ctx = { cwd: dir, hasUI: true, isIdle: () => false,
@@ -21,7 +25,13 @@ async function fixture(t, control) {
   }, { cleanupRetryMs: 100, rex: { control: async (...args) => { calls.push(args); return control?.(...args); }, inspect: async () => ({ window: 'window' }) } });
   const root = join(dir, 'rex-adapter', 'parent');
   const boundary = () => events.turn_end({ entries: [], context: { canContinue: true }, outcome: 'completed' }, ctx);
-  t.after(async () => { events.session_shutdown(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    events.session_shutdown();
+    for (const [i, k] of keys.entries()) {
+      if (previous[i] === undefined) delete process.env[k]; else process.env[k] = previous[i];
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
   return { dir, root, events, commands, tools, entries, widgets, messages, calls, ctx, boundary };
 }
 async function until(predicate) {
@@ -261,6 +271,8 @@ test('compact theme uses desaturated blue title/rules and muted one-line task te
   assert.match(lines[2], /review.*Review the change/);
   assert.ok(tokens.some(token => token?.kind === 'rgb' && token.r === 126 && token.g === 152 && token.b === 173));
   assert.ok(!tokens.includes('warning')); assert.ok(tokens.includes('muted'));
+  const noCmd = overviewLines(Array.from({ length: 7 }, (_, i) => ({ id: `${i}`, kind: 'shell', taskState: 'running', name: `j${i}`, task: 'run' })), 80, theme, 'en', { showCommand: false });
+  assert.doesNotMatch(noCmd.join('\n'), /\/rex-tasks/);
 });
 
 test('task list and details stay in overlays, with no notification or transcript dump', async t => {

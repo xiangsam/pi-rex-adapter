@@ -12,6 +12,17 @@ async function temporary(t) {
   const root = await mkdtemp(join(tmpdir(), 'pi-rex-test-'));
   t.after(() => rm(root, { recursive: true, force: true })); return root;
 }
+function inRex(t) {
+  const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'];
+  const prev = keys.map(k => process.env[k]);
+  delete process.env.TERN_PANE; delete process.env.TERM_PROGRAM;
+  process.env.REX_SESSION = 'rex'; process.env.REX_BLOCK = 'parent';
+  t.after(() => {
+    for (const [i, k] of keys.entries()) {
+      if (prev[i] === undefined) delete process.env[k]; else process.env[k] = prev[i];
+    }
+  });
+}
 test('rex executable is resolved again after its path disappears', async t => {
   const root = await temporary(t);
   const first = join(root, 'a'), second = join(root, 'b'), pinned = join(root, 'pinned');
@@ -263,6 +274,7 @@ test('completion pushes one follow-up, reload does not replay it, BTW returns on
   assert.equal(h.messages.length, 2);
 });
 test('control rejects arbitrary IDs without contacting Rex', async t => {
+  inRex(t);
   const dir = await temporary(t), h = harness(dir); t.after(() => h.events.session_shutdown());
   await h.events.session_start({}, h.ctx);
   const result = await h.tools.rex_control.execute('call', { id: '../someone-else', action: 'close' }, undefined, undefined, h.ctx);
@@ -335,6 +347,7 @@ test('idle parent wakes once for a batch; error detail survives an existing resu
 });
 
 test('close is idempotent, coalesces concurrent calls and cancellation wins the exit race', async t => {
+  inRex(t);
   const dir = await temporary(t), root = join(dir, 'rex-adapter', 'parent');
   const run = await prepareRun(root, { kind: 'shell', name: 'long-job', task: 'sleep 30', status: 'running' }, '');
   let calls = 0;
@@ -404,6 +417,7 @@ test('user abort suppresses an already scheduled idle wake; results survive for 
 });
 
 test('failed close does not persist a cancellation and can be retried', async t => {
+  inRex(t);
   const dir = await temporary(t), root = join(dir, 'rex-adapter', 'parent');
   const run = await prepareRun(root, { kind: 'shell', name: 'test', task: 'true' }, '');
   let calls = 0;
@@ -418,6 +432,7 @@ test('failed close does not persist a cancellation and can be retried', async t 
 });
 
 test('closing an idle interactive Pi preserves its completed task when close causes a signal exit', async t => {
+  inRex(t);
   const dir = await temporary(t), root = join(dir, 'rex-adapter', 'parent');
   const run = await prepareRun(root, { kind: 'agent', name: 'review', task: 'review', rexSession: 'rex' }, '');
   await atomicJson(join(run.dir, 'result.json'), { text: 'done', status: 'completed' });
