@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Rex, rexExecutable, piExecutable, detectHost, atomicJson, readJson, listRuns, prepareRun,
   contextSnapshot, cleanupForkSession, tailFile, runStatus, runStates } from './core.mjs';
 import { Tern, ternExecutable } from './tern.mjs';
+import { offerEnvironment } from './environment.mjs';
 
 import { withLayoutLock, existingBtw, choosePlacement } from './layout.mjs';
 import { registerChild } from './child.mjs';
@@ -37,6 +38,8 @@ export default function adapter(pi, dependencies = {}) {
   const pending = new Map();
   const tracked = new Map(), cleanup = new Map(), cleanupErrors = new Map();
   const cleanedForks = new Set();
+  const offers = new Set();
+  const offerEnv = dependencies.offerEnvironment || offerEnvironment;
   let cleanupWorker, rescan = false, uiKey = 'empty', statusText, lifetime = new AbortController();
   const signalFor = signal => signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
   const active = new Set();
@@ -301,6 +304,7 @@ export default function adapter(pi, dependencies = {}) {
     overviewRows = []; uiKey = 'empty'; statusText = undefined;
     generation++; lifetime.abort(); lifetime = new AbortController();
     lifecycle?.stop(); lifecycle = undefined; lifecycleStarting = undefined;
+    for (const offer of offers) offer.close(); offers.clear();
     clearInterval(timer); clearTimeout(debounce); clearTimeout(wakeTimer); wakeTimer = undefined; watcher?.close();
     watcher = undefined; timer = undefined; scanning = undefined; cleanupWorker = undefined;
     current = undefined; pending.clear(); inbox.clear(); tracked.clear(); cleanup.clear(); cleanupErrors.clear(); cleanedForks.clear();
@@ -367,7 +371,6 @@ export default function adapter(pi, dependencies = {}) {
         runtime: kind === 'shell' ? 'shell-runner' : 'direct-pi',
         backend: host.backend, rexSession: parent.session, anchor: parent.block,
         ...(kind === 'shell' ? {} : { piBin: await piExecutable() }),
-        path: process.env.PATH,
         model: params.model || btwConfig?.model || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
         thinking: params.thinking || btwConfig?.thinking || pi.getThinkingLevel(),
         ...(btwConfig?.tools ? { tools: btwConfig.tools } : {}),
@@ -383,8 +386,14 @@ export default function adapter(pi, dependencies = {}) {
         ? contextSnapshot(ctx.sessionManager.getBranch())
         : '';
       const run = await prepareRun(launchRoot, options, context, fork);
-      let requested = false;
+      let requested = false, offer;
       try {
+        signal.throwIfAborted();
+        let currentOffer;
+        currentOffer = await offerEnv(process.env, { kind, onClose: () => { if (currentOffer) offers.delete(currentOffer); } });
+        offer = currentOffer;
+        if (offer) offers.add(offer);
+        run.envSocket = offer?.path;
         signal.throwIfAborted();
         requested = true;
         run.block = await client.open(run, runner, signal);
@@ -392,8 +401,9 @@ export default function adapter(pi, dependencies = {}) {
       } catch (e) {
         // Creation can have succeeded even if its acknowledgement was lost.
         run.status = requested ? 'uncertain' : 'cancelled'; run.error = e.message;
-        if (!requested) run.closed = true;
+        if (!requested) { run.closed = true; offer?.close(); }
       }
+      delete run.envSocket;
       await atomicJson(join(run.dir, 'run.json'), run);
       if (epoch === generation) { tracked.set(run.id, run.dir); monitor(); void reconcile(); }
       return { id: run.id, block: run.block, window: run.window, status: run.status, error: run.error, artifacts: run.dir,

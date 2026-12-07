@@ -7,15 +7,30 @@ import { finished } from 'node:stream/promises';
 import { atomicJson, readJson, piArgs } from './core.mjs';
 import { loadConfig } from './config.mjs';
 import { shellStart, shellEnd } from './shell-display.mjs';
+import { receiveEnvironment } from './environment.mjs';
 
 // New launches use this supervisor only for shell jobs. Keep the Pi branch for
 // legacy manifests; new Agent/BTW panes exec Pi directly from Rex.
 const dir = process.argv[2];
+const envSocket = process.argv[3];
 const run = await readJson(join(dir, 'run.json'));
+let baseEnv = process.env;
+if (envSocket) {
+  try { baseEnv = await receiveEnvironment(envSocket); }
+  catch (error) {
+    const message = `Environment launch failed: ${error.message}`;
+    console.error(message);
+    if (run?.kind === 'shell') {
+      await atomicJson(join(dir, 'result.json'), { text: message, status: 'failed', createdAt: new Date().toISOString() });
+    }
+    await atomicJson(join(dir, 'exit.json'), { code: 1, error: message, at: new Date().toISOString() });
+    process.exit(1);
+  }
+}
 const extension = fileURLToPath(new URL('./index.mjs', import.meta.url));
 const shell = run.kind === 'shell';
 const display = shell && process.stdout.isTTY;
-const language = display ? (await loadConfig(run.configCwd || run.cwd)).config.language : 'en';
+const language = display ? (await loadConfig(run.configCwd || run.cwd, { env: baseEnv })).config.language : 'en';
 const startedAt = Date.now();
 const script = !shell && /\.[cm]?js$/.test(run.piBin);
 await atomicJson(join(dir, 'activity.json'), { task: 'running', process: 'running', at: new Date().toISOString() });
@@ -23,9 +38,9 @@ const grouped = shell && process.platform !== 'win32';
 const child = spawn(shell ? (run.shell || '/bin/sh') : script ? process.execPath : run.piBin,
   shell ? ['-c', run.task] : [...(script ? [run.piBin] : []), ...piArgs(run, extension)], {
   cwd: run.cwd, stdio: shell ? ['ignore', 'pipe', 'pipe'] : 'inherit', detached: grouped,
-  env: { ...process.env,
-    ...(shell && process.env.PYTHONUNBUFFERED === undefined ? { PYTHONUNBUFFERED: '1' } : {}),
-    PATH: run.path || process.env.PATH, PI_REX_RUN_DIR: dir },
+  env: { ...baseEnv,
+    ...(shell && baseEnv.PYTHONUNBUFFERED === undefined ? { PYTHONUNBUFFERED: '1' } : {}),
+    PATH: run.path || baseEnv.PATH, PI_REX_RUN_DIR: dir },
 });
 let outputTail = '', outputError, escalation;
 const outputAbort = new AbortController();

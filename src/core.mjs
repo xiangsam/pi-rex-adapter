@@ -112,7 +112,7 @@ export class Rex {
     args.push('-s', manifest.rexSession, '-c', manifest.cwd);
     if (split || !layout) args.push('--label', manifest.name);
     args.push('--focus=false', '--keep-open', '--shell=none', '--json', '--',
-      ...(manifest.runtime === 'direct-pi' ? directPiCommand(manifest) : [process.execPath, runner, manifest.dir]));
+      ...launchCommand(manifest, runner));
     const result = await this.json(args, signal);
     if (!Array.isArray(result.block_ids) || typeof result.block_ids[0] !== 'string') {
       throw new Error('Rex returned no block ID; inspect Rex before retrying.');
@@ -339,7 +339,17 @@ export function piArgs(run, extension) {
   return args;
 }
 
-// env replaces itself with Pi; no adapter supervisor remains in the PTY.
+export function launchCommand(run, runner) {
+  if (run.runtime === 'direct-pi') {
+    if (!run.envSocket) return directPiCommand(run);
+    const binary = run.piBin || 'pi';
+    const command = [...(/\.[cm]?js$/.test(binary) ? [process.execPath, binary] : [binary]), ...piArgs(run, fileURLToPath(new URL('./index.mjs', import.meta.url)))];
+    return [process.execPath, fileURLToPath(new URL('./env-launcher.mjs', import.meta.url)), run.envSocket, run.dir, ...command];
+  }
+  return run.envSocket ? [process.execPath, runner, run.dir, run.envSocket] : [process.execPath, runner, run.dir];
+}
+
+// Compatibility for callers opening older manifests without an environment socket.
 export function directPiCommand(run) {
   const binary = run.piBin || 'pi';
   return ['/usr/bin/env', `PI_REX_RUN_DIR=${run.dir}`, ...(run.path ? [`PATH=${run.path}`] : []),
