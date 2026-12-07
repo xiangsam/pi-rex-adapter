@@ -340,12 +340,13 @@ export function piArgs(run, extension) {
 }
 
 export function launchCommand(run, runner) {
-  if (!run.envSocket) return run.runtime === 'direct-pi' ? directPiCommand(run) : [process.execPath, runner, run.dir];
-  const binary = run.piBin || 'pi';
-  const command = run.runtime === 'direct-pi'
-    ? [...(/\.[cm]?js$/.test(binary) ? [process.execPath, binary] : [binary]), ...piArgs(run, fileURLToPath(new URL('./index.mjs', import.meta.url)))]
-    : [process.execPath, runner, run.dir];
-  return [process.execPath, fileURLToPath(new URL('./env-launcher.mjs', import.meta.url)), run.envSocket, run.dir, ...command];
+  if (run.runtime === 'direct-pi') {
+    if (!run.envSocket) return directPiCommand(run);
+    const binary = run.piBin || 'pi';
+    const command = [...(/\.[cm]?js$/.test(binary) ? [process.execPath, binary] : [binary]), ...piArgs(run, fileURLToPath(new URL('./index.mjs', import.meta.url)))];
+    return [process.execPath, fileURLToPath(new URL('./env-launcher.mjs', import.meta.url)), run.envSocket, run.dir, ...command];
+  }
+  return run.envSocket ? [process.execPath, runner, run.dir, run.envSocket] : [process.execPath, runner, run.dir];
 }
 
 // Compatibility for callers opening older manifests without an environment socket.

@@ -37,6 +37,8 @@ export default function adapter(pi, dependencies = {}) {
   const pending = new Map();
   const tracked = new Map(), cleanup = new Map(), cleanupErrors = new Map();
   const cleanedForks = new Set();
+  const offers = new Set();
+  const offerEnv = dependencies.offerEnvironment || offerEnvironment;
   let cleanupWorker, rescan = false, uiKey = 'empty', statusText, lifetime = new AbortController();
   const signalFor = signal => signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
   const active = new Set();
@@ -279,6 +281,7 @@ export default function adapter(pi, dependencies = {}) {
     overviewRows = []; uiKey = 'empty'; statusText = undefined;
     generation++; lifetime.abort(); lifetime = new AbortController();
     lifecycle?.stop(); lifecycle = undefined; lifecycleStarting = undefined;
+    for (const offer of offers) offer.close(); offers.clear();
     clearInterval(timer); clearTimeout(debounce); clearTimeout(wakeTimer); wakeTimer = undefined; watcher?.close();
     watcher = undefined; timer = undefined; scanning = undefined; cleanupWorker = undefined;
     current = undefined; pending.clear(); inbox.clear(); tracked.clear(); cleanup.clear(); cleanupErrors.clear(); cleanedForks.clear();
@@ -355,8 +358,11 @@ export default function adapter(pi, dependencies = {}) {
       let requested = false, offer;
       try {
         signal.throwIfAborted();
-        offer = await offerEnvironment();
-        run.envSocket = offer.path;
+        let currentOffer;
+        currentOffer = await offerEnv(process.env, { kind, onClose: () => { if (currentOffer) offers.delete(currentOffer); } });
+        offer = currentOffer;
+        if (offer) offers.add(offer);
+        run.envSocket = offer?.path;
         signal.throwIfAborted();
         requested = true;
         run.block = await client.open(run, runner, signal);
