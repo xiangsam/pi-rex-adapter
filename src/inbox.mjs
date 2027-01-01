@@ -3,18 +3,20 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { atomicJson, readJson } from './core.mjs';
 
+const FOLLOWUP_VERSION = 1;
+
 export async function readFollowupTracking(dir) {
   const path = join(dir, 'followups.json');
   const record = await readJson(path);
-  if (record !== undefined && record.version !== 1) {
-    throw new Error(`Follow-up tracking in ${path} is version ${record.version}; this Pi session supports version 1. Reload this Pi session to load the installed adapter.`);
+  if (record !== undefined && record.version !== FOLLOWUP_VERSION) {
+    throw new Error(`Follow-up tracking in ${path} is version ${record.version}; this Pi session supports version ${FOLLOWUP_VERSION}. Reload this Pi session to load the installed adapter.`);
   }
   return record;
 }
 
 export async function writeFollowupTracking(dir, { confirmed, stuck }) {
   const previous = await readFollowupTracking(dir);
-  const record = { version: 1, confirmed: [...new Set([...(previous?.confirmed || []), ...confirmed])], stuck };
+  const record = { version: FOLLOWUP_VERSION, confirmed: [...new Set([...(previous?.confirmed || []), ...confirmed])], stuck };
   await atomicJson(join(dir, 'followups.json'), record);
   return record;
 }
