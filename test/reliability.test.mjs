@@ -1654,6 +1654,7 @@ test('close during receipt read suppresses stale stuck notice', { timeout: 10000
     execFileSync('mkfifo', [held]);
     h.boundary();
     fd = await fifoWriter(held);
+    await replaceWithFifo(held);
     writeSync(fd, '{}'); closeSync(fd); fd = undefined;
     fd = await fifoWriter(held);
     await rm(held);
