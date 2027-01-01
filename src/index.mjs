@@ -688,7 +688,14 @@ export default function adapter(pi, dependencies = {}) {
     tool(
       'subagent',
       'Launch a bounded task in a persistent interactive Pi terminal in a Rex tab. Result arrives automatically; do not poll. Review the handoff, then promptly call rex_finish unless another agent turn is needed; retained files remain usable for integration and testing. Use separate checkouts for parallel writers.',
-      schema(fields, ['task']),
+      schema({
+        ...fields,
+        systemPrompt: { type: 'string', description: 'Text that replaces the system prompt' },
+        systemPromptFile: { type: 'string', description: 'File whose text replaces the system prompt' },
+        appendSystemPrompt: { type: 'string', description: 'Text appended to the system prompt' },
+        appendSystemPromptFile: { type: 'string', description: 'File whose text is appended to the system prompt' },
+        contextFiles: { type: 'boolean', description: 'Skip AGENTS.md and CLAUDE.md context files when false' },
+      }, ['task']),
       (p, ctx, signal) => launch('agent', p, ctx, signal),
       {
         promptSnippet: 'Delegate a bounded task to an independent Pi agent in a Rex tab; results arrive automatically',
