@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import adapter from '../src/index.mjs';
 import { prepareRun, atomicJson, readJson } from '../src/core.mjs';
 import { overviewLines, fit, orderRows, activeOverviewRows } from '../src/overview.mjs';
+import { t as translate } from '../src/i18n.mjs';
 
 async function fixture(t, control) {
   const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'];
@@ -58,6 +59,18 @@ async function task(root, kind, status = 'completed') {
   else await atomicJson(join(run.dir, 'activity.json'), { task: status, process: status === 'running' ? 'running' : 'idle' });
   return run;
 }
+
+for (const [language, expected] of [
+  ['en', 'Rex · Input not confirmed; retained. Fix the input error, then /reload.'],
+  ['zh', 'Rex · 输入尚未确认接收，已保留；修复输入错误后 /reload 重试'],
+]) test(`pending-input text applies to both pane kinds (${language})`, () => {
+  assert.equal(translate(language, 'inputPending'), expected);
+});
+
+test('syntax check includes the inbox module', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.match(pkg.scripts.check, /node --check src\/inbox\.mjs(?:\s|$)/);
+});
 
 test('main-page widget shows active agents and shell tasks only; can hide and restore across reload', async t => {
   const h = await fixture(t);
@@ -273,6 +286,84 @@ test('compact theme uses desaturated blue title/rules and muted one-line task te
   assert.ok(!tokens.includes('warning')); assert.ok(tokens.includes('muted'));
   const noCmd = overviewLines(Array.from({ length: 7 }, (_, i) => ({ id: `${i}`, kind: 'shell', taskState: 'running', name: `j${i}`, task: 'run' })), 80, theme, 'en', { showCommand: false });
   assert.doesNotMatch(noCmd.join('\n'), /\/rex-tasks/);
+});
+
+for (const status of ['completed', 'failed', 'interrupted']) test(`turn handoff orders consumed requests for ${status}`, async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent', status);
+  await atomicJson(join(run.dir, 'turn-one.json'), { status, text: 'REPORT BODY', requests: ['request-one'] });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.ok(content.indexOf('request-one') > content.indexOf(`: ${status}`));
+  assert.ok(content.indexOf('request-one') < content.indexOf('REPORT BODY'));
+  assert.match(content, new RegExp(`consumed by this turn \\(${status}`));
+  assert.match(content, /rex_followup/);
+  if (status === 'completed') assert.match(content, /rex_finish/);
+  else assert.doesNotMatch(content, /rex_finish/);
+});
+
+test('turn handoff places two unreported IDs before previews and text without finish guidance', async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent');
+  for (const id of ['one', 'two']) await atomicJson(join(run.dir, `input-${id}.json`), { id, text: `preview-${id}`, createdAt: id });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.ok(content.indexOf('one (unread)') > 0);
+  assert.ok(content.indexOf('two (unread)') > content.indexOf('one (unread)'));
+  assert.ok(content.indexOf('two (unread)') < content.indexOf('preview-one'));
+  assert.ok(content.indexOf('two (unread)') < content.indexOf('REPORT BODY'));
+  assert.doesNotMatch(content, /rex_finish|rex_followup/);
+});
+
+test('failed live handoff includes unreported state and follow-up guidance', async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent', 'failed');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'preview', createdAt: '1' });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'failed', text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /one \(unread\)/); assert.match(content, /rex_followup/); assert.doesNotMatch(content, /rex_finish/);
+});
+
+test('exited completed handoff offers finish but not follow-up', async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent');
+  await atomicJson(join(run.dir, 'exit.json'), { code: 0 });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /rex_finish/); assert.doesNotMatch(content, /rex_followup/);
+});
+
+for (const status of ['failed', 'interrupted']) test(`exited ${status} handoff names no tool`, async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent', status);
+  await atomicJson(join(run.dir, 'exit.json'), { code: 0 });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status, text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /REPORT BODY/); assert.doesNotMatch(content, /rex_finish|rex_followup/);
+});
+
+for (const status of ['completed', 'failed']) test(`closed agent ${status} handoff names no tool`, async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent', status);
+  await atomicJson(join(run.dir, 'run.json'), { ...run, closed: true });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status, text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /REPORT BODY/); assert.doesNotMatch(content, /rex_finish|rex_followup/);
+});
+
+for (const requests of [undefined, []]) test(`empty requests add no line (${String(requests)})`, async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent');
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'REPORT BODY', requests });
+  await h.events.session_start({}, h.ctx);
+  assert.equal(h.boundary().entries[0].content.split('\n')[1], 'REPORT BODY');
+});
+
+test('six-item batch retains unreported IDs ahead of long report text', async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent');
+  for (const id of ['one', 'two']) await atomicJson(join(run.dir, `input-${id}.json`), { id, text: `preview-${id}`, createdAt: id });
+  for (let i = 0; i < 6; i++) await atomicJson(join(run.dir, `turn-${i}.json`), { status: 'completed', text: 'X'.repeat(16000), sequence: i + 1 });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /one \(unread\), two \(unread\)/);
 });
 
 test('task list and details stay in overlays, with no notification or transcript dump', async t => {

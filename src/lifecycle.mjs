@@ -11,6 +11,17 @@ export function rexExit(value) {
     source: 'rex', at: new Date().toISOString() };
 }
 
+export async function probeLifecycle(client, run, signal) {
+  try {
+    const process = await client.process(run, signal);
+    const exit = rexExit(process.last_exit);
+    return exit ? { exit } : undefined;
+  } catch (error) {
+    if (missingBlock(error, run)) return { closed: true };
+    throw error;
+  }
+}
+
 // Caller holds the parent's layout lock, shared with launch and explicit close.
 export async function recordLifecycle(run, observation, signal) {
   const [latest, previousExit, result, activity] = await Promise.all(['run', 'exit', 'result', 'activity']
@@ -67,16 +78,18 @@ export function observeLifecycles({ client, root, signal, onChange, onError = ()
   }
   async function probe(run, state) {
     if (!valid() || !runs.has(run.id) || !state.ready || sessions.get(state.session) !== state) return;
+    let observation;
     try {
-      const process = await client.process(run, signal);
-      state.delay = retryMs;
-      const exit = rexExit(process.last_exit);
-      if (exit) await save(run, { exit });
+      observation = await probeLifecycle(client, run, signal);
+      if (!observation?.closed) {
+        state.delay = retryMs;
+        if (observation) await save(run, observation);
+      }
     } catch (error) {
       if (!valid()) return;
-      if (missingBlock(error, run)) await save(run, { closed: true });
-      else { reconnect(state, error); }
+      reconnect(state, error);
     }
+    if (observation?.closed) await save(run, observation);
   }
   function queueProbe(run, state) {
     const previous = state.probing;

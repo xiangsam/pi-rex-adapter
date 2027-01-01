@@ -330,11 +330,13 @@ export async function cleanupForkSession(run) {
   catch { return false; }
 }
 
+export const INPUT_PROTOCOL = 1;
+
 export async function prepareRun(root, options, context, fork) {
   const id = randomUUID();
   const dir = join(root, id);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const run = { inputProtocol: 1, interactive: options.kind === 'agent', ...options, id, dir, createdAt: new Date().toISOString(), status: 'launching' };
+  const run = { inputProtocol: INPUT_PROTOCOL, interactive: options.kind === 'agent', ...options, id, dir, createdAt: new Date().toISOString(), status: 'launching' };
   let forked;
   if (options.kind === 'btw') {
     const systemPromptFile = join(dir, 'system-prompt.md');

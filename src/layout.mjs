@@ -1,6 +1,6 @@
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { atomicJson, cleanupForkSession, listRuns, readJson, runStatus } from './core.mjs';
+import { atomicJson, cleanupForkSession, INPUT_PROTOCOL, listRuns, readJson, runStatus } from './core.mjs';
+import { writeInput } from './inbox.mjs';
 import { DEFAULT_CONFIG } from './config.mjs';
 
 export { withLayoutLock } from './core.mjs';
@@ -56,13 +56,12 @@ export async function existingBtw(root, client, options) {
       continue;
     }
     if (options.task) {
-      if (run.inputProtocol !== 1) throw new Error('Reload this existing BTW Pi to enable question delivery, or close it and start a new BTW.');
+      if (run.inputProtocol !== INPUT_PROTOCOL) throw new Error('Reload this existing BTW Pi to enable question delivery, or close it and start a new BTW.');
       if ((options.cwd && options.cwd !== run.cwd) || (options.model && options.model !== run.model)) {
         throw new Error('Existing BTW uses another cwd/model. Close it or use /btw --new (fresh: true) to start a new conversation.');
       }
-      const request = randomUUID();
       signal?.throwIfAborted();
-      await atomicJson(join(run.dir, `input-${request}.json`), { id: request, text: options.task, createdAt: new Date().toISOString() });
+      const request = await writeInput(run.dir, options.task, signal);
       return { id: run.id, block: run.block, window: run.window, reused: true, request, status: 'queued', artifacts: run.dir };
     }
     await client.control(run, 'focus', signal);
