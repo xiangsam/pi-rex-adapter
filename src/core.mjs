@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { access, mkdir, readFile, rename, rm, writeFile, readdir, open, stat } from 'node:fs/promises';
 import { accessSync, constants, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export async function atomicJson(path, value) {
@@ -365,6 +365,86 @@ export async function prepareRun(root, options, context, fork) {
   await writeFile(join(dir, 'prompt.md'), prompt, { mode: 0o600 });
   return run;
 }
+const PI_EXTENSION_SOURCE_PREFIXES = ['builtin:', 'npm:', 'github:', 'git:', 'http://', 'https://', 'ssh://'];
+
+function isPiExtensionSource(entry) {
+  const prefix = PI_EXTENSION_SOURCE_PREFIXES.filter(value => entry.trimmed.startsWith(value))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!prefix) return false;
+  let specifier = entry.trimmed.slice(prefix.length).trim();
+  if (prefix === 'git:' && specifier.startsWith('//')) specifier = specifier.slice(2).trim();
+  if (!specifier) throw new Error(`${entry.label} has an empty Pi source specifier; provide a non-empty specifier.`);
+  return true;
+}
+
+function resolveResourcePath(entry, cwd, stat, access) {
+  const path = resolve(cwd, entry.trimmed);
+  const label = `${entry.label} resolved to ${JSON.stringify(path)}:`;
+  const missing = `${label} path is missing or a symlink is broken; pass an existing path.`;
+  let stats;
+  try { stats = stat(path); }
+  catch (error) {
+    const code = error.code || 'UNKNOWN';
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new Error(missing);
+    const guidance = code === 'EACCES' || code === 'EPERM' ? 'check permissions' : 'check the path and filesystem';
+    throw new Error(`${label} cannot inspect path (${code}); ${guidance}.`);
+  }
+  if (!stats.isFile() && !stats.isDirectory()) {
+    throw new Error(`${label} target is not a file or directory; pass a file or directory.`);
+  }
+  try { access(path, constants.R_OK); }
+  catch (error) {
+    const code = error.code || 'UNKNOWN';
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new Error(missing);
+    if (code === 'EACCES' || code === 'EPERM') throw new Error(`${label} target is not readable (${code}); check permissions.`);
+    throw new Error(`${label} cannot check readability (${code}); check the path and filesystem.`);
+  }
+  if (entry.parameter === 'skillPaths' && stats.isFile() && !path.endsWith('.md')) {
+    throw new Error(`${label} skill file path must end in .md; pass a Markdown file or directory.`);
+  }
+  return path;
+}
+
+export function resolveSubagentResourceControls(params, cwd, { statSync: stat = statSync, accessSync: access = accessSync } = {}) {
+  for (const parameter of ['ambientSkills', 'ambientExtensions']) {
+    if (params[parameter] !== undefined && typeof params[parameter] !== 'boolean') {
+      throw new Error(`${parameter} must be a boolean when supplied.`);
+    }
+  }
+  const lists = ['skillPaths', 'extensions'];
+  for (const parameter of lists) {
+    if (params[parameter] !== undefined && !Array.isArray(params[parameter])) {
+      throw new Error(`${parameter} must be an array of strings when supplied.`);
+    }
+  }
+  for (const parameter of lists) {
+    for (const [index, entry] of (params[parameter] || []).entries()) {
+      if (typeof entry !== 'string') throw new Error(`${parameter}[${index}] must be a string.`);
+    }
+  }
+  if (params.skillPaths?.length === 0) throw new Error('skillPaths must not be empty; omit skillPaths, and set ambientSkills: false instead if you want to suppress ambient skills.');
+  if (params.extensions?.length === 0) throw new Error('extensions must not be empty; omit extensions, and set ambientExtensions: false instead if you want to suppress ambient extensions.');
+  const normalized = {};
+  for (const parameter of lists) {
+    if (params[parameter] === undefined) continue;
+    normalized[parameter] = params[parameter].map((raw, index) => {
+      const label = `${parameter}[${index}] ${JSON.stringify(raw)}`;
+      if (raw.includes('\0')) throw new Error(`${label} contains a NUL byte; pass a path or source without NUL bytes.`);
+      const trimmed = raw.trim();
+      if (!trimmed) throw new Error(`${label} is blank; pass a non-blank path or source.`);
+      if (/^file:/i.test(trimmed)) throw new Error(`${label} is a file: URI; pass a filesystem path instead.`);
+      return { parameter, label, trimmed };
+    });
+  }
+  for (const entry of normalized.extensions || []) entry.source = isPiExtensionSource(entry);
+  const result = {};
+  if (params.ambientSkills === false) result.noSkills = true;
+  if (normalized.skillPaths) result.skillPaths = normalized.skillPaths.map(entry => resolveResourcePath(entry, cwd, stat, access));
+  if (params.ambientExtensions === false) result.noExtensions = true;
+  if (normalized.extensions) result.extensions = normalized.extensions.map(entry => entry.source ? entry.trimmed : resolveResourcePath(entry, cwd, stat, access));
+  return result;
+}
+
 export function piArgs(run, extension) {
   const name = `${run.kind === 'btw' ? 'BTW' : 'Agent'} · ${run.name}`;
   const args = ['--session', join(run.dir, 'session.jsonl'), '--name', name, '-e', extension];
@@ -375,6 +455,12 @@ export function piArgs(run, extension) {
   if (run.thinking) args.push('--thinking', run.thinking);
   if (run.tools) args.push('--tools', run.tools);
   if (run.noMcp) args.push('--no-mcp');
+  if (run.kind === 'agent') {
+    if (run.noSkills) args.push('--no-skills');
+    for (const path of run.skillPaths || []) args.push('--skill', path);
+    if (run.noExtensions) args.push('--no-extensions');
+    for (const entry of run.extensions || []) args.push('-e', entry);
+  }
   if (run.kind === 'btw') {
     args.push('--', `@${join(run.dir, 'prompt.md')}`, 'Answer the BTW side question above directly.');
   } else {
