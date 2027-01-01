@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import adapter from '../src/index.mjs';
 import { prepareRun, atomicJson, readJson } from '../src/core.mjs';
 import { overviewLines, fit, orderRows, activeOverviewRows } from '../src/overview.mjs';
+import { t as translate } from '../src/i18n.mjs';
 
 async function fixture(t, control) {
   const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'];
@@ -58,6 +59,13 @@ async function task(root, kind, status = 'completed') {
   else await atomicJson(join(run.dir, 'activity.json'), { task: status, process: status === 'running' ? 'running' : 'idle' });
   return run;
 }
+
+for (const [language, expected] of [
+  ['en', 'Rex · Input not confirmed; retained. Fix the input error, then /reload.'],
+  ['zh', 'Rex · 输入尚未确认接收，已保留；修复输入错误后 /reload 重试'],
+]) test(`pending-input text applies to both pane kinds (${language})`, () => {
+  assert.equal(translate(language, 'inputPending'), expected);
+});
 
 test('syntax check includes the inbox module', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));

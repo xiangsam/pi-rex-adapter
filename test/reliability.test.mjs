@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, mkdir, writeFile, readFile, stat } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readFile, stat, readdir } from 'node:fs/promises';
+import { constants, openSync, writeSync, closeSync, lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import adapter from '../src/index.mjs';
 import { registerChild } from '../src/child.mjs';
@@ -436,6 +437,341 @@ test('repeated task-manager commands share one panel and a later invocation can 
   await until(() => overlays.length === 2);
   overlays[1].handleInput('tui.select.cancel');
   await reopened;
+});
+
+async function childFixture(t, { kind = 'agent', entries = [], hasUI = false, idle = true, run = true } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'rex-child-tracking-'));
+  const events = {}, sent = [], notices = [];
+  const ctx = { cwd: dir, hasUI, isIdle: () => idle, sessionManager: {
+    getEntries: () => entries, getBranch: () => [{ type: 'message' }],
+  }, ui: { notify: (...args) => notices.push(args), setStatus() {}, setWidget() {} } };
+  if (run) await atomicJson(join(dir, 'run.json'), { kind, interactive: kind === 'agent', inputProtocol: 1, cwd: dir });
+  const pi = { on: (name, handler) => { events[name] = handler; }, registerCommand() {},
+    appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
+    sendUserMessage: (text, options) => sent.push({ text, options }),
+  };
+  registerChild(pi, dir);
+  t.after(async () => { await events.session_shutdown(); await delay(20); await rm(dir, { recursive: true, force: true }); });
+  return { dir, events, sent, notices, entries, ctx, pi };
+}
+const tracking = (confirmed = [], stuck = []) => ({ version: 1, confirmed, stuck });
+const queueChildInput = (dir, id, text = id) => atomicJson(join(dir, `input-${id}.json`), { id, text, createdAt: id });
+function storeChildMessage(h, text) {
+  h.entries.push({ type: 'message', message: { role: 'user', content: text } });
+  h.events.message_end({ message: { role: 'user', content: text } });
+}
+async function childTurns(dir) {
+  return Promise.all((await readdir(dir)).filter(name => /^turn-.*\.json$/.test(name)).map(name => readJson(join(dir, name))));
+}
+
+test('tracking helpers preserve unsupported and malformed records and union confirmations', async t => {
+  const h = await childFixture(t);
+  const { readFollowupTracking, writeFollowupTracking } = await import('../src/inbox.mjs');
+  const path = join(h.dir, 'followups.json');
+  assert.equal(await readFollowupTracking(h.dir), undefined);
+  for (const bytes of ['{"version":2,"confirmed":[],"stuck":[]}', '{"confirmed":[],"stuck":[]}', '{']) {
+    await writeFile(path, bytes);
+    const expected = bytes === '{' ? SyntaxError : new RegExp(`Follow-up tracking in .* is version ${bytes.includes(':2') ? '2' : 'undefined'}; this Pi session supports version 1\\. Reload this Pi session to load the installed adapter\\.`);
+    await assert.rejects(readFollowupTracking(h.dir), expected);
+    await assert.rejects(writeFollowupTracking(h.dir, tracking(['new'])), expected);
+    assert.equal(await readFile(path, 'utf8'), bytes);
+  }
+  await atomicJson(path, tracking(['old'], ['stale']));
+  assert.deepEqual(await writeFollowupTracking(h.dir, tracking(['new'], ['current'])), tracking(['old', 'new'], ['current']));
+  assert.deepEqual(await readFollowupTracking(h.dir), tracking(['old', 'new'], ['current']));
+});
+
+test('child session start unions persisted and session confirmations and clears stuck', async t => {
+  const entries = [{ type: 'custom', customType: 'rex_input', data: { ids: ['session'] } }];
+  const h = await childFixture(t, { entries });
+  await atomicJson(join(h.dir, 'followups.json'), tracking(['persisted'], ['old']));
+  await h.events.session_start({}, h.ctx);
+  assert.deepEqual(await readJson(join(h.dir, 'followups.json')), tracking(['persisted', 'session'], []));
+});
+
+for (const kind of ['agent', 'btw']) test(`${kind} reports unreadable tracking and resumes pickup after repair`, async t => {
+  const h = await childFixture(t, { kind, hasUI: true });
+  const path = join(h.dir, 'followups.json');
+  const unhandled = [];
+  const listener = error => unhandled.push(error);
+  process.on('unhandledRejection', listener);
+  t.after(() => process.off('unhandledRejection', listener));
+  await writeFile(path, '{');
+  await queueChildInput(h.dir, 'one', 'waiting');
+  await h.events.session_start({}, h.ctx);
+  await delay(2200);
+  assert.deepEqual(h.sent, []);
+  assert.ok(h.notices.some(([message]) => message.startsWith('Rex input:')));
+  await rm(path);
+  await until(() => h.sent.length === 1);
+  assert.equal(h.sent[0].text, 'waiting');
+  assert.deepEqual(await readJson(path), tracking());
+  assert.deepEqual(unhandled, []);
+});
+
+for (const [label, bytes] of [
+  ['malformed', '{'], ['version 2', '{"version":2,"confirmed":[],"stuck":[]}'],
+  ['missing version', '{"confirmed":[],"stuck":[]}'],
+]) test(`child holds input and preserves ${label} tracking across session start`, async t => {
+  const h = await childFixture(t);
+  const path = join(h.dir, 'followups.json');
+  await writeFile(path, bytes);
+  await queueChildInput(h.dir, 'one', 'waiting');
+  await h.events.session_start({}, h.ctx);
+  await delay(2200);
+  assert.deepEqual(h.sent, []);
+  assert.equal(await readFile(path, 'utf8'), bytes);
+});
+
+test('fresh child session skips durable confirmations', async t => {
+  const h = await childFixture(t);
+  await atomicJson(join(h.dir, 'followups.json'), tracking(['one']));
+  await queueChildInput(h.dir, 'one', 'already received');
+  await h.events.session_start({}, h.ctx);
+  await delay(2200);
+  assert.deepEqual(h.sent, []);
+});
+
+for (const reason of ['new', 'resume', 'fork', 'reload']) test(`fresh child ${reason} skips confirmed input`, async t => {
+  const h = await childFixture(t);
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'one', 'confirmed text');
+  await until(() => h.sent.length === 1);
+  storeChildMessage(h, h.sent[0].text);
+  await until(() => h.entries.some(entry => entry.customType === 'rex_input'));
+  await h.events.session_shutdown({ reason });
+  const next = {}, sent = [], entries = [];
+  registerChild({ on: (name, handler) => { next[name] = handler; }, registerCommand() {},
+    appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
+    sendUserMessage: text => sent.push(text),
+  }, h.dir);
+  const ctx = { ...h.ctx, sessionManager: { getEntries: () => entries, getBranch: () => [{ type: 'message' }] } };
+  t.after(async () => { await next.session_shutdown(); });
+  await next.session_start({}, ctx);
+  await delay(2200);
+  assert.deepEqual(sent, []);
+});
+
+for (const hasUI of [false, true]) test(`stuck retry persists and confirmation clears it (UI ${hasUI})`, { timeout: 20000 }, async t => {
+  const h = await childFixture(t, { hasUI });
+  await atomicJson(join(h.dir, 'followups.json'), tracking(['C'], ['F']));
+  await queueChildInput(h.dir, 'F'); await queueChildInput(h.dir, 'G');
+  await h.events.session_start({}, h.ctx);
+  assert.deepEqual(await readJson(join(h.dir, 'followups.json')), tracking(['C'], []));
+  await until(() => h.sent.length === 1);
+  assert.equal(h.sent[0].text, 'F\n\nG');
+  await delay(10500);
+  await until(async () => (await readJson(join(h.dir, 'followups.json')))?.stuck.length === 2);
+  assert.deepEqual((await readJson(join(h.dir, 'followups.json'))).stuck, ['F', 'G']);
+  storeChildMessage(h, h.sent[0].text);
+  await until(async () => (await readJson(join(h.dir, 'followups.json')))?.confirmed.includes('G'));
+  assert.deepEqual(await readJson(join(h.dir, 'followups.json')), tracking(['C', 'F', 'G'], []));
+});
+
+test('headless child retains stuck attempt and blocks later input', { timeout: 20000 }, async t => {
+  const h = await childFixture(t);
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'first');
+  await until(() => h.sent.length === 1);
+  await delay(10500);
+  await queueChildInput(h.dir, 'second');
+  await delay(2200);
+  assert.equal(h.sent.length, 1);
+  assert.deepEqual(await readJson(join(h.dir, 'followups.json')), tracking([], ['first']));
+});
+
+test('failed confirmation write holds the next input until repair', async t => {
+  const h = await childFixture(t);
+  const path = join(h.dir, 'followups.json'), unhandled = [];
+  const listener = error => unhandled.push(error); process.on('unhandledRejection', listener);
+  t.after(() => process.off('unhandledRejection', listener));
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'one'); await until(() => h.sent.length === 1);
+  await writeFile(path, '{'); await queueChildInput(h.dir, 'two');
+  storeChildMessage(h, 'one'); await delay(2200);
+  assert.equal(h.sent.length, 1);
+  await rm(path); await until(() => h.sent.length === 2);
+  assert.deepEqual((await readJson(path)).confirmed, ['one']);
+  assert.deepEqual(unhandled, []);
+});
+
+test('failed stuck record write retries after repair without unhandled rejection', { timeout: 20000 }, async t => {
+  const h = await childFixture(t);
+  const path = join(h.dir, 'followups.json'), unhandled = [];
+  const listener = error => unhandled.push(error); process.on('unhandledRejection', listener);
+  t.after(() => process.off('unhandledRejection', listener));
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'one'); await until(() => h.sent.length === 1);
+  await writeFile(path, '{'); await delay(10500); await rm(path);
+  await delay(1200);
+  assert.deepEqual(await readJson(path), tracking([], ['one']));
+  assert.deepEqual(unhandled, []);
+});
+
+test('shutdown waits for a confirmation write', async t => {
+  const h = await childFixture(t);
+  await atomicJson(join(h.dir, 'followups.json'), tracking());
+  await h.events.session_start({}, h.ctx); await queueChildInput(h.dir, 'one');
+  await until(() => h.sent.length === 1); storeChildMessage(h, 'one'); await delay(0);
+  await h.events.session_shutdown();
+  assert.deepEqual(JSON.parse(readFileSync(join(h.dir, 'followups.json'), 'utf8')).confirmed, ['one']);
+});
+
+test('unawaited shutdown preserves confirmations across a new session', async t => {
+  const h = await childFixture(t);
+  await atomicJson(join(h.dir, 'followups.json'), tracking());
+  await h.events.session_start({}, h.ctx); await queueChildInput(h.dir, 'one');
+  await until(() => h.sent.length === 1); storeChildMessage(h, 'one'); await delay(0);
+  const shutdown = h.events.session_shutdown();
+  h.entries.push({ type: 'custom', customType: 'rex_input', data: { ids: ['two'] } });
+  await h.events.session_start({}, h.ctx); await shutdown;
+  assert.deepEqual((await readJson(join(h.dir, 'followups.json'))).confirmed, ['one', 'two']);
+});
+
+async function fifoWriter(path, stopped = () => false) {
+  for (let i = 0; i < 300; i++) {
+    if (stopped()) return undefined;
+    try { return openSync(path, constants.O_WRONLY | constants.O_NONBLOCK); }
+    catch (error) { if (error.code !== 'ENXIO') throw error; }
+    await delay(10);
+  }
+  assert.fail('Timed out waiting for FIFO reader');
+}
+function unblockFifo(path) {
+  try {
+    if (!lstatSync(path).isFIFO()) return;
+    const fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
+    try { writeSync(fd, JSON.stringify(tracking())); } finally { closeSync(fd); }
+  } catch (error) {
+    if (!['ENOENT', 'ENXIO', 'EPIPE'].includes(error.code)) throw error;
+  }
+}
+async function replaceWithFifo(path) { await rm(path, { force: true }); execFileSync('mkfifo', [path]); }
+
+test('in-flight and malformed record writes hold later inputs', { timeout: 15000 }, async t => {
+  const h = await childFixture(t), path = join(h.dir, 'followups.json');
+  try {
+    await h.events.session_start({}, h.ctx); await queueChildInput(h.dir, 'one');
+    await until(() => h.sent.length === 1); await replaceWithFifo(path);
+    await queueChildInput(h.dir, 'two'); storeChildMessage(h, 'one');
+    await delay(2200); assert.equal(h.sent.length, 1);
+    let fd = await fifoWriter(path); writeSync(fd, '{'); closeSync(fd);
+    await delay(2200); assert.equal(h.sent.length, 1);
+    fd = await fifoWriter(path); writeSync(fd, JSON.stringify(tracking())); closeSync(fd);
+    await until(() => h.sent.length === 2);
+    assert.deepEqual((await readJson(path)).confirmed, ['one']);
+  } finally { unblockFifo(path); }
+});
+
+test('shutdown flushes confirmation queued behind a held session-start write', { timeout: 10000 }, async t => {
+  const entries = [{ type: 'custom', customType: 'rex_input_attempt', data: { ids: ['one'], text: 'one' } }];
+  const h = await childFixture(t, { entries, idle: false }), path = join(h.dir, 'followups.json');
+  let fd;
+  try {
+    await replaceWithFifo(path);
+    let started = false;
+    const start = h.events.session_start({}, h.ctx).then(() => { started = true; });
+    await delay(50); assert.equal(started, false);
+    fd = await fifoWriter(path);
+    storeChildMessage(h, 'one');
+    await until(() => entries.some(entry => entry.customType === 'rex_input'));
+    const shutdown = h.events.session_shutdown();
+    writeSync(fd, JSON.stringify(tracking())); closeSync(fd); fd = undefined;
+    await shutdown; await start;
+    assert.deepEqual((await readJson(path)).confirmed, ['one']);
+  } finally { if (fd !== undefined) { writeSync(fd, JSON.stringify(tracking())); closeSync(fd); } unblockFifo(path); }
+});
+
+test('confirmation during inbox reads holds pickup until the record is current', { timeout: 12000 }, async t => {
+  const entries = [{ type: 'custom', customType: 'rex_input_attempt', data: { ids: ['one'], text: 'one' } }];
+  const h = await childFixture(t, { entries, run: false }), path = join(h.dir, 'followups.json');
+  let armed = false, settled, fd;
+  h.ctx.isIdle = () => {
+    if (armed) {
+      armed = false; entries.push({ type: 'message', message: { role: 'user', content: 'one' } });
+      settled = h.events.agent_settled({}, h.ctx);
+    }
+    return true;
+  };
+  const seen = [];
+  h.pi.sendUserMessage = text => {
+    const record = lstatSync(path).isFIFO() ? 'held' : JSON.parse(readFileSync(path, 'utf8'));
+    seen.push({ text, record });
+  };
+  try {
+    await queueChildInput(h.dir, 'one'); await queueChildInput(h.dir, 'two');
+    await h.events.session_start({}, h.ctx); await replaceWithFifo(path); armed = true;
+    fd = await fifoWriter(path, () => seen.length > 0);
+    assert.deepEqual(seen, []);
+    await delay(2200);
+    assert.deepEqual(seen, []);
+    writeSync(fd, JSON.stringify(tracking())); closeSync(fd); fd = undefined;
+    await until(() => seen.length === 1);
+    assert.equal(seen[0].text, 'two'); assert.deepEqual(seen[0].record.confirmed, ['one']);
+    await settled;
+  } finally { if (fd !== undefined) { writeSync(fd, JSON.stringify(tracking())); closeSync(fd); } unblockFifo(path); }
+});
+
+test('child reports only confirmed request IDs not already reported', async t => {
+  const entries = [{ type: 'custom', customType: 'rex_input', data: { ids: ['old', 'new'] } }];
+  const h = await childFixture(t, { entries });
+  await atomicJson(join(h.dir, 'turn-earlier.json'), { requests: ['old'] });
+  await atomicJson(join(h.dir, 'turn-legacy.json'), { text: 'older report' });
+  await h.events.session_start({}, h.ctx); await h.events.agent_settled({}, h.ctx);
+  const reports = await childTurns(h.dir);
+  assert.deepEqual(reports.find(report => report.status === 'completed').requests, ['new']);
+  assert.equal((await readJson(join(h.dir, 'result.json'))).requests, undefined);
+});
+
+for (const status of ['completed', 'failed', 'interrupted']) test(`consumed request appears in ${status} report`, async t => {
+  const entries = [{ type: 'custom', customType: 'rex_input', data: { ids: ['one'] } }];
+  const h = await childFixture(t, { entries });
+  h.ctx.sessionManager.getBranch = () => [{ type: 'message', message: { role: 'assistant', content: 'answer', stopReason: status === 'failed' ? 'error' : 'stop' } }];
+  await h.events.session_start({}, h.ctx); await h.events.agent_settled({ aborted: status === 'interrupted' }, h.ctx);
+  const [report] = await childTurns(h.dir);
+  assert.equal(report.status, status); assert.deepEqual(report.requests, ['one']);
+});
+
+test('fresh child attributes durable confirmed request without session entries', async t => {
+  const h = await childFixture(t);
+  await atomicJson(join(h.dir, 'followups.json'), tracking(['one']));
+  await h.events.session_start({}, h.ctx); await h.events.agent_settled({}, h.ctx);
+  assert.deepEqual((await childTurns(h.dir))[0].requests, ['one']);
+});
+
+test('settled handler hold attributes a waiting input to the next turn', async t => {
+  const h = await childFixture(t);
+  await h.events.session_start({}, h.ctx);
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const earlierHandler = (async () => { await held; })();
+  try {
+    await queueChildInput(h.dir, 'one');
+    await until(() => h.sent.length === 1);
+    await delay(1100);
+    assert.ok(h.entries.some(entry => entry.customType === 'rex_input_attempt'));
+    const settling = h.events.agent_settled({}, h.ctx);
+    await settling;
+    assert.deepEqual((await childTurns(h.dir))[0].requests, []);
+    release(); await earlierHandler;
+    await h.events.agent_start();
+    storeChildMessage(h, 'one');
+    await until(() => h.entries.some(entry => entry.customType === 'rex_input'));
+    await h.events.agent_settled({}, h.ctx);
+    assert.deepEqual((await childTurns(h.dir)).sort((a, b) => a.sequence - b.sequence).map(report => report.requests), [[], ['one']]);
+  } finally { release(); }
+});
+
+test('interrupted first turn permits a waiting input once', async t => {
+  const h = await childFixture(t);
+  h.ctx.sessionManager.getBranch = () => [];
+  await queueChildInput(h.dir, 'one'); await h.events.session_start({}, h.ctx);
+  await delay(2200); assert.deepEqual(h.sent, []);
+  await h.events.agent_settled({ aborted: true }, h.ctx);
+  assert.equal((await childTurns(h.dir))[0].status, 'interrupted');
+  await until(() => h.sent.length === 1);
+  assert.deepEqual(h.sent[0], { text: 'one', options: { expandPromptTemplates: false } });
+  await delay(1100); assert.equal(h.sent.length, 1);
 });
 
 async function runnerFixture(t, task) {

@@ -3,6 +3,28 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { atomicJson, readJson } from './core.mjs';
 
+export async function readFollowupTracking(dir) {
+  const path = join(dir, 'followups.json');
+  const record = await readJson(path);
+  if (record !== undefined && record.version !== 1) {
+    throw new Error(`Follow-up tracking in ${path} is version ${record.version}; this Pi session supports version 1. Reload this Pi session to load the installed adapter.`);
+  }
+  return record;
+}
+
+export async function writeFollowupTracking(dir, { confirmed, stuck }) {
+  const previous = await readFollowupTracking(dir);
+  const record = { version: 1, confirmed: [...new Set([...(previous?.confirmed || []), ...confirmed])], stuck };
+  await atomicJson(join(dir, 'followups.json'), record);
+  return record;
+}
+
+export async function reportedRequests(dir) {
+  const files = (await readdir(dir)).filter(file => /^turn-.*\.json$/.test(file));
+  const reports = await Promise.all(files.map(file => readJson(join(dir, file))));
+  return new Set(reports.flatMap(report => report?.requests || []));
+}
+
 export async function writeInput(dir, text) {
   const files = (await readdir(dir)).filter(file => /^input-.*\.json$/.test(file));
   const inputs = await Promise.all(files.map(file => readJson(join(dir, file))));
