@@ -3,9 +3,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export const DEFAULT_CONFIG = Object.freeze({ language: 'en', panesPerTab: 2, subagentNotifications: true });
-const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+export const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
-function parseTools(value) {
+export function parseTools(value) {
   if (typeof value === 'string') {
     const list = value.split(',').map(part => part.trim()).filter(Boolean);
     return list.length ? list.join(',') : undefined;

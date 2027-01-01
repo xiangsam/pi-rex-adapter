@@ -5,6 +5,7 @@ import { access, mkdir, readFile, rename, rm, writeFile, readdir, open, stat } f
 import { accessSync, constants, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { THINKING_LEVELS, parseTools } from './config.mjs';
 
 export async function atomicJson(path, value) {
   const temp = `${path}.${randomUUID()}.tmp`;
@@ -365,6 +366,35 @@ export async function prepareRun(root, options, context, fork) {
   await writeFile(join(dir, 'prompt.md'), prompt, { mode: 0o600 });
   return run;
 }
+export function subagentControls(params) {
+  const controls = {};
+  if (params.thinking !== undefined) {
+    if (typeof params.thinking !== 'string' || !THINKING_LEVELS.has(params.thinking)) {
+      throw new Error(`thinking must be one of ${[...THINKING_LEVELS].join(', ')}`);
+    }
+    controls.thinking = params.thinking;
+  }
+  for (const name of ['tools', 'excludeTools']) {
+    const value = params[name];
+    if (value === undefined) continue;
+    if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) {
+      throw new Error(`${name} must be an array of strings`);
+    }
+    const normalized = parseTools(value.join(','));
+    if (!normalized) throw new Error(`${name} must name at least one tool; omit ${name} for no restriction`);
+    const entry = normalized.split(',').find(item => item.startsWith('+') || item.startsWith('-'));
+    if (entry) throw new Error(name === 'tools'
+      ? `tools must use plain tool names or * patterns, not "${entry}"; use excludeTools to exclude tools`
+      : `excludeTools must use plain tool names or * patterns without a + or - prefix (got "${entry}")`);
+    controls[name] = normalized;
+  }
+  if (params.mcp !== undefined) {
+    if (typeof params.mcp !== 'boolean') throw new Error('mcp must be a boolean');
+    if (!params.mcp) controls.noMcp = true;
+  }
+  return controls;
+}
+
 export function piArgs(run, extension) {
   const name = `${run.kind === 'btw' ? 'BTW' : 'Agent'} · ${run.name}`;
   const args = ['--session', join(run.dir, 'session.jsonl'), '--name', name, '-e', extension];
@@ -374,6 +404,7 @@ export function piArgs(run, extension) {
   if (run.model) args.push('--model', run.model);
   if (run.thinking) args.push('--thinking', run.thinking);
   if (run.tools) args.push('--tools', run.tools);
+  if (run.excludeTools) args.push('--exclude-tools', run.excludeTools);
   if (run.noMcp) args.push('--no-mcp');
   if (run.kind === 'btw') {
     args.push('--', `@${join(run.dir, 'prompt.md')}`, 'Answer the BTW side question above directly.');

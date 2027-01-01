@@ -3,7 +3,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Rex, rexExecutable, piExecutable, detectHost, atomicJson, readJson, listRuns, prepareRun,
-  contextSnapshot, cleanupForkSession, tailFile, runStatus, runStates } from './core.mjs';
+  contextSnapshot, cleanupForkSession, tailFile, runStatus, runStates, subagentControls } from './core.mjs';
 import { Tern, ternExecutable } from './tern.mjs';
 import { offerEnvironment } from './environment.mjs';
 
@@ -11,7 +11,7 @@ import { withLayoutLock, existingBtw, choosePlacement } from './layout.mjs';
 import { registerChild } from './child.mjs';
 import { directRun, observeLifecycles } from './lifecycle.mjs';
 import { createDialogs } from './dialog.mjs';
-import { DEFAULT_CONFIG, loadConfig } from './config.mjs';
+import { DEFAULT_CONFIG, THINKING_LEVELS, loadConfig } from './config.mjs';
 import { t } from './i18n.mjs';
 import { taskRow, showOverview, activeOverviewRows, orderRows, rowLabel, plain, fit } from './overview.mjs';
 
@@ -347,6 +347,7 @@ export default function adapter(pi, dependencies = {}) {
     if (!root || ctx.sessionManager.getSessionId() !== current?.sessionManager.getSessionId()) throw new Error('Session is not ready');
     const host = detectHost();
     if (!host) throw new Error('Start Pi inside Rex (REX_BLOCK) or Tern (TERN_PANE).');
+    const controls = kind === 'agent' ? subagentControls(params) : {};
     const task = params.task?.trim();
     const name = params.name?.trim() || fit(task?.split('\n')[0] || kind, 48);
     const launchRoot = root, epoch = generation;
@@ -375,6 +376,7 @@ export default function adapter(pi, dependencies = {}) {
         thinking: params.thinking || btwConfig?.thinking || pi.getThinkingLevel(),
         ...(btwConfig?.tools ? { tools: btwConfig.tools } : {}),
         ...(btwConfig?.mcp === false ? { noMcp: true } : {}),
+        ...controls,
         configCwd: ctx.cwd,
       };
       options.layout = await choosePlacement(launchRoot, client, options, signal, config.panesPerTab);
@@ -688,7 +690,13 @@ export default function adapter(pi, dependencies = {}) {
     tool(
       'subagent',
       'Launch a bounded task in a persistent interactive Pi terminal in a Rex tab. Result arrives automatically; do not poll. Review the handoff, then promptly call rex_finish unless another agent turn is needed; retained files remain usable for integration and testing. Use separate checkouts for parallel writers.',
-      schema(fields, ['task']),
+      schema({
+        ...fields,
+        thinking: { type: 'string', enum: [...THINKING_LEVELS], description: 'Thinking level for this subagent' },
+        tools: { type: 'array', items: { type: 'string' }, description: 'Tool names or patterns to allow' },
+        excludeTools: { type: 'array', items: { type: 'string' }, description: 'Tool names or patterns to exclude' },
+        mcp: { type: 'boolean', description: 'Disable built-in MCP when false' },
+      }, ['task']),
       (p, ctx, signal) => launch('agent', p, ctx, signal),
       {
         promptSnippet: 'Delegate a bounded task to an independent Pi agent in a Rex tab; results arrive automatically',
