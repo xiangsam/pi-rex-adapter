@@ -136,7 +136,7 @@ BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可
 
 | 工具 | 参数与行为 |
 | --- | --- |
-| `subagent` | `task`，可选 `name,cwd,model,fork`；启动后台 Pi，自动回传 |
+| `subagent` | `task`，可选 `name,cwd,model,fork,ambientSkills,skillPaths,ambientExtensions,extensions`；启动后台 Pi，自动回传 |
 | `btw` | deferred 工具；可选 `task,name,cwd,model,thinking,fork,fresh`；`task` 可省略以聚焦，`fresh:true` 重新分叉替换旧侧聊，手动回传 |
 | `bg_run` | `command`，可选 `name,cwd`；启动后台 shell，自动回传 |
 | `bg_logs` | `id`；读取 shell 日志最后 16 KB；无日志时返回 `logAvailable:false` 与说明，agent/BTW 结果通过 `rex_tasks` 查看 |
@@ -152,6 +152,27 @@ BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可
 失败或中断的任务保留以便诊断、继续交互；检查结果后，如需关闭，显式调用 `rex_control({id, action: "close"})`。`rex_finish` 仍仅用于 completed 且 idle/已退出的任务；拒绝时会说明当前任务和进程状态，以及显式关闭方式。
 
 任务浮层的 Esc 每次返回一层：详情/错误 → 任务菜单 → 任务列表 → 关闭。重复调用 `/rex-tasks` 不会叠加任务管理器。
+
+### 子 agent 的 skills 与 extensions
+
+这些参数只作用于 `subagent`，并在该 pane 的整个生命周期内有效。布尔开关与列表相互独立：`true` 等同于省略，`false` 关闭对应资源的自动发现，列表则在自动发现开启或关闭时都添加显式指定的资源。不需要列表时请省略；`skillPaths: []` 与 `extensions: []` 会报错。`btw`、`/rex-agent` 和 shell 任务不使用这些参数。以下资源语义以 Pi 1.12.0 为准。
+
+| 参数 | 行为 |
+| --- | --- |
+| `ambientSkills` | 默认 `true`；`false` 不加载自动发现和配置的 skills。 |
+| `skillPaths` | 添加本地文件系统路径，不按 skill 名称查找。 |
+| `ambientExtensions` | 默认 `true`；`false` 不加载自动发现、配置和 built-in extensions。 |
+| `extensions` | 添加本地 extension 路径或下述 Pi source。 |
+
+adapter 始终相对于父 Pi 工具上下文中的 `ctx.cwd` 解析 skill 和本地 extension 路径，即使通过 `cwd` 给子 agent 指定其他目录也一样。`~` 不会展开成主目录，逗号也不会拆分条目。`file:` URI 会被拒绝。每个本地目标必须已存在、可读，并且是文件或目录；skill 文件的路径必须以小写 `.md` 结尾，也可以传入 skill 目录。adapter 在启动前检查这些条件，但无法排除检查后、Pi 加载前文件发生变化的情况。
+
+`extensions` 只把 `builtin:`、`npm:`、`github:`、`git:`、`http://`、`https://`、`ssh://` 识别为 Pi source，其他字符串按本地路径处理。adapter 会去掉 source 首尾空白后原样交给 Pi，不检查 built-in 名称，也不做网络或安装检查。Pi 会刷新未固定版本的 source。安装失败时，Pi 可能只发出警告并在没有该扩展的情况下继续。Pi 1.12.0 的离线探测还观察到，缺失的远程 source 会被静默跳过，退出码为 0。source 被接受或子 agent 启动成功，都不保证扩展已经安装。
+
+`ambientSkills:false` 对应 Pi 的 `--no-skills`。此时 Pi 仍会加载 `skillPaths`、显式 extension 包（`-e`）自带的 skills，以及扩展通过 `resources_discover` 添加的 skills。同名冲突时，显式 extension 包中的 skill 和 ambient skill 优先于 `skillPaths`（`--skill`）。没有 description 的 `.md` skill 可能被 Pi 跳过。prompt templates 和 themes 仍按 ambient 资源加载。即使两个 ambient 开关都为 `false`，Pi 仍会解析 `settings.json` 中的 `packages`，并可能安装缺失的配置包。因此，这些开关不保证子 agent 只获得列出的 skills。
+
+`ambientExtensions:false` 对应 Pi 的 `--no-extensions`。Pi 会丢弃所有未列出的 extensions，包括项目 `.pi/extensions`（即使有 `--approve`）、权限或安全 gate，以及扩展注册的 model providers；只有 adapter 自己的 reporting hook 仍会自动加载。请显式列出子 agent 需要的扩展，或选择不依赖已移除 provider 的模型；adapter 仍会传递所选模型或父会话模型。Pi 1.12.0 的探测中，未知模型以 1 退出，父会话只收到 `failed; exit=1` 和 `Pi process exited.`。这些探测没有直接观察到 provider 被移除导致该退出，因此这一因果关系仍是推断。
+
+无论 ambient extensions 是否关闭，adapter 总是首先加载自己的 child reporting hook，因此不要再把 adapter 本身列入 `extensions`。加载另一个 checkout，或同时加载 adapter 的 `src/` 目录和入口文件，可能让 hook 注册并启动两次；重复注册和启动已经实测，是否会造成重复结果投递尚未验证。
 
 ## 生命周期与恢复
 

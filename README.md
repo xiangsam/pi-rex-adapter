@@ -180,7 +180,7 @@ The overview reflects the child's last reported activity. Opening it does not in
 
 | Tool | Parameters and behavior |
 | --- | --- |
-| `subagent` | `task`; optional `name,cwd,model,fork`. Starts an interactive Pi with automatic reports. |
+| `subagent` | `task`; optional `name,cwd,model,fork,ambientSkills,skillPaths,ambientExtensions,extensions`. Starts an interactive Pi with automatic reports. |
 | `btw` | Deferred tool. Optional `task,name,cwd,model,thinking,fork,fresh`; omit `task` to focus, supply a question to reuse, or set `fresh:true` to replace with a fresh branch fork. Reports are explicit. |
 | `bg_run` | `command`; optional `name,cwd`. Starts a shell job with automatic completion delivery. |
 | `bg_logs` | `id`. Reads the last 16 KB of shell output. A missing log returns `logAvailable:false` and a note; agent/BTW results are available through `rex_tasks`. |
@@ -192,6 +192,27 @@ The overview reflects the child's last reported activity. Opening it does not in
 `fork:false` omits the parent snapshot. `interrupt` sends Escape to Pi and interrupts only its current turn, leaving the interactive session open. Use `bg_kill` or `close` to stop a shell job. Control tools accept only full task UUIDs owned by the current parent session, not arbitrary Rex block IDs.
 
 Inside Rex or Tern, `subagent`, `bg_run`, and `rex_finish` are exposed directly by default and contribute concise Pi `promptSnippet` and `promptGuidelines` entries (steering long-running/timeout shell commands from `bash` to `bg_run`). `btw` and low-frequency diagnostic, log, and control tools use Pi's deferred discovery. If neither `tool_search` nor `codemode` is active, necessary controls are exposed directly while tasks need attention. Outside Rex and Tern, no tools or slash commands are registered at startup; if you resume a session with existing Rex/Tern task history, pending results still deliver automatically and only read-only `rex_tasks` and `bg_logs` are loaded on demand (and hidden again via `exposure: "hidden"` when switching to a plain session). Native Pi tools are unchanged.
+
+### Subagent skills and extensions
+
+`subagent` accepts four optional resource controls for the pane's lifetime. Each boolean and list works independently: `true` is the same as omission, `false` disables that kind of ambient discovery, and a list adds explicit resources with discovery on or off. Omit an unused list; `skillPaths: []` and `extensions: []` are errors. These controls do not apply to `btw`, `/rex-agent`, or shell jobs. The resource semantics below follow Pi 1.12.0.
+
+| Parameter | Behavior |
+| --- | --- |
+| `ambientSkills` | Defaults to `true`. `false` suppresses discovered and configured skills. |
+| `skillPaths` | Adds literal local skill paths, not skill names. |
+| `ambientExtensions` | Defaults to `true`. `false` suppresses discovered, configured, and built-in extensions. |
+| `extensions` | Adds local extension paths or the Pi source forms below. |
+
+The adapter resolves skill and local extension paths against the parent's tool-context `ctx.cwd`, even when the child `cwd` differs. It treats `~` as a literal path component and never splits entries on commas. `file:` URIs are rejected. Each local target must exist, be readable, and be a file or directory; a skill file must end in lowercase `.md`, while a skill directory is also valid. These checks run before launch, but a path can change before Pi loads it.
+
+`extensions` recognizes `builtin:`, `npm:`, `github:`, `git:`, `http://`, `https://`, and `ssh://` sources; every other entry is a local path. The adapter passes a recognized, trimmed source to Pi unchanged, without checking built-in names, network access, or installation. Pi refreshes unpinned sources. A failed installation can warn and continue without the extension. Pi 1.12.0 probes also observed an offline missing remote source skipped silently with exit 0. An accepted source or a successful launch does not guarantee installation.
+
+`ambientSkills:false` passes Pi's `--no-skills`. Pi still loads `skillPaths`, skills bundled in explicit extension packages (`-e`), and skills added by an extension's `resources_discover` handler. Skills from explicit extension packages and ambient skills take precedence over same-named `skillPaths` (`--skill`) entries. Pi can skip a `.md` skill without a description. Prompt templates and themes remain ambient. Even with both ambient controls off, Pi still resolves `settings.json` `packages` and can install missing configured packages. These controls do not limit the child to only the listed skills.
+
+`ambientExtensions:false` passes Pi's `--no-extensions`. Pi drops every non-listed extension, including project `.pi/extensions` despite `--approve`, permission or safety gates, and extension-registered model providers; only the adapter's own reporting hook remains automatic. Explicitly list what the child needs or choose a model whose provider remains available; the adapter still forwards the selected or parent model. Pi 1.12.0 probes observed an unknown model exit 1, with only `failed; exit=1` and `Pi process exited.` in the parent receipt. They did not directly observe a dropped provider causing that exit; that connection is an inference.
+
+The adapter always loads its own child reporting hook first, even with ambient extensions disabled, so do not list the adapter itself. Loading a separate checkout, or listing the adapter's `src/` directory alongside its entry file, can register and start the hook twice. Those duplicate registrations and starts were measured; duplicate result delivery has not been verified.
 
 ## Workspace and layout
 
