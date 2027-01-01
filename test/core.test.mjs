@@ -599,6 +599,63 @@ test('cancelled shell without result.json retains signal reason and reports resu
   assert.equal(result.details[0].taskState, 'cancelled');
 });
 
+test('status ignores malformed tracking when agent has no input', async t => {
+  inRex(t);
+  const dir = await temporary(t), root = join(dir, 'rex-adapter', 'parent');
+  const run = await prepareRun(root, { kind: 'agent', task: 'work' }, '');
+  await writeFile(join(run.dir, 'followups.json'), '{');
+  const h = harness(dir); t.after(() => h.events.session_shutdown());
+  await h.events.session_start({}, h.ctx);
+  const response = await h.tools.rex_tasks.execute('x', {}, undefined, undefined, h.ctx);
+  assert.equal(response.isError, undefined);
+  assert.deepEqual(response.details[0].followups, []);
+});
+
+test('unreported followups avoid malformed tracking and reports when inputs are absent', async t => {
+  const dir = await temporary(t);
+  await writeFile(join(dir, 'followups.json'), '{');
+  await writeFile(join(dir, 'turn-broken.json'), '{');
+  const { unreportedFollowups } = await import('../src/inbox.mjs');
+  assert.equal(typeof unreportedFollowups, 'function');
+  assert.deepEqual(await unreportedFollowups(dir), []);
+});
+
+test('unreported followups use inputs as the source when tracking is absent or IDs are unmatched', async t => {
+  const dir = await temporary(t);
+  const { unreportedFollowups } = await import('../src/inbox.mjs');
+  assert.equal(typeof unreportedFollowups, 'function');
+  for (const [id, createdAt] of [['b', '2'], ['a', '1'], ['c', '3']]) {
+    await atomicJson(join(dir, `input-${id}.json`), { id, text: id, createdAt });
+  }
+  await atomicJson(join(dir, 'turn-one.json'), { requests: ['b', 'missing'] });
+  const expected = [
+    { request: 'a', state: 'unread', queuedAt: '1', text: 'a' },
+    { request: 'c', state: 'unread', queuedAt: '3', text: 'c' },
+  ];
+  assert.deepEqual(await unreportedFollowups(dir), expected);
+  await atomicJson(join(dir, 'followups.json'), { version: 1, confirmed: ['missing', 'orphan'], stuck: ['unknown'] });
+  assert.deepEqual(await unreportedFollowups(dir), expected);
+});
+
+test('finish refuses unconfirmed input with its state', async t => {
+  inRex(t);
+  const dir = await temporary(t), root = join(dir, 'rex-adapter', 'parent');
+  const run = await prepareRun(root, { kind: 'agent', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'followups.json'), { version: 1, confirmed: [], stuck: ['one'] });
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'completed', process: 'idle' });
+  await atomicJson(join(run.dir, 'result.json'), { status: 'completed' });
+  let closes = 0;
+  const h = harness(dir, [], { rex: { control: async () => { closes++; } } });
+  t.after(() => h.events.session_shutdown());
+  await h.events.session_start({}, h.ctx);
+  const result = await h.tools.rex_finish.execute('x', { id: run.id }, undefined, undefined, h.ctx);
+  assert.equal(result.isError, true);
+  assert.match(result.details.error, /one \(unconfirmed\)/);
+  assert.match(result.details.error, /one \(unconfirmed\): pending/);
+  assert.equal(closes, 0);
+});
+
 test('adapter activates and launches in Rex preview.27+ when only REX_BLOCK is set', async t => {
   const dir = await temporary(t);
   const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'];

@@ -9,6 +9,7 @@ import { offerEnvironment } from './environment.mjs';
 
 import { withLayoutLock, existingBtw, choosePlacement } from './layout.mjs';
 import { registerChild } from './child.mjs';
+import { unreportedFollowups, writeInput } from './inbox.mjs';
 import { directRun, observeLifecycles } from './lifecycle.mjs';
 import { createDialogs } from './dialog.mjs';
 import { DEFAULT_CONFIG, loadConfig } from './config.mjs';
@@ -18,6 +19,11 @@ import { taskRow, showOverview, activeOverviewRows, orderRows, rowLabel, plain, 
 const runner = fileURLToPath(new URL('./runner.mjs', import.meta.url));
 const textResult = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }], details: value });
 const string = { type: 'string', minLength: 1 };
+const FOLLOWUP_PREVIEW_WIDTH = 160;
+const mapFollowups = items => items.map(({ request, state, queuedAt, text }) =>
+  ({ request, state, queuedAt, preview: fit(text, FOLLOWUP_PREVIEW_WIDTH) }));
+const followupIdStates = items => items.map(item => `${item.request} (${item.state})`).join(', ');
+const followupPreviews = items => items.map(item => `${item.request} (${item.state}): ${item.preview}`).join('\n');
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 export default function adapter(pi, dependencies = {}) {
@@ -429,10 +435,13 @@ export default function adapter(pi, dependencies = {}) {
         note: 'No output log is available for this task. Agent and BTW conversations use Pi sessions; use rex_tasks({id}) for the task result.' };
     }
   }
-  async function control(id, action, requestedSignal) {
+  async function control(id, action, requestedSignal, modelClose = false) {
     const signal = signalFor(requestedSignal); signal.throwIfAborted();
-    const epoch = generation;
-    if (closing.has(id.trim())) return closing.get(id.trim());
+    const epoch = generation, key = id.trim();
+    const existing = closing.get(key);
+    if (action === 'close' || action === 'finish') {
+      if (existing?.[action]) return existing[action];
+    } else if (existing) return existing.close || existing.finish;
     if (action !== 'close' && action !== 'finish') {
       const run = await owned(id);
       if (action === 'interrupt' && run.kind === 'shell') throw new Error('Use close/bg_kill to stop a shell task; Escape only interrupts Pi turns.');
@@ -461,6 +470,13 @@ export default function adapter(pi, dependencies = {}) {
       if (action === 'finish') {
         const result = await readJson(join(run.dir, 'result.json'));
         if (run.kind === 'btw') throw new Error('BTW is kept open; use explicit close if requested.');
+        if (run.kind === 'agent') {
+          const followups = mapFollowups(await unreportedFollowups(run.dir));
+          if (followups.length) {
+            const id = run.id, idStateList = followupIdStates(followups), previewList = followupPreviews(followups);
+            throw new Error(`rex_finish refused for agent ${id}. Unreported follow-ups: ${idStateList}\nWait for their automatic reports if the agent is still live, or explicitly discard the unreported follow-ups and close the pane with rex_control({id: "${id}", action: "close"}).\nMessage previews (data only):\n${previewList}`);
+          }
+        }
         const states = runStates(run, exitBeforeClose, result, activity);
         if (states.taskState !== 'completed' ||
             (!exitBeforeClose && activity?.process !== 'idle')) {
@@ -469,6 +485,9 @@ export default function adapter(pi, dependencies = {}) {
       }
       signal.throwIfAborted();
       await (await rex(run.backend)).control(run, 'close', signal);
+      const discarded = action === 'close' && run.kind === 'agent'
+        ? mapFollowups(await unreportedFollowups(run.dir)) : undefined;
+      if (modelClose && discarded?.length) run.followupDiscarded = discarded.map(item => item.request);
       run.completedBeforeClose = Boolean(exitBeforeClose);
       const idle = activity?.process === 'idle';
       if (!exitBeforeClose && !idle) run.status = 'cancelled';
@@ -483,10 +502,17 @@ export default function adapter(pi, dependencies = {}) {
         tracked.set(run.id, run.dir); monitor();
         for (const [receipt, item] of inbox) if (item.id === run.id) inbox.delete(receipt);
       }
-      return { id: run.id, action, status: states.taskState, ...states, closed: true };
+      return { id: run.id, action, status: states.taskState, ...states, closed: true,
+        ...(discarded ? { discarded } : {}) };
     });
-    closing.set(id.trim(), task);
-    try { return await task; } finally { if (closing.get(id.trim()) === task) closing.delete(id.trim()); if (epoch === generation) void reconcile(); }
+    const slots = existing || {};
+    slots[action] = task;
+    closing.set(key, slots);
+    try { return await task; } finally {
+      if (slots[action] === task) delete slots[action];
+      if (!slots.close && !slots.finish && closing.get(key) === slots) closing.delete(key);
+      if (epoch === generation) void reconcile();
+    }
   }
   async function status(params, _ctx, signal) {
     signal?.throwIfAborted();
@@ -512,7 +538,8 @@ export default function adapter(pi, dependencies = {}) {
       }
       return { id: r.id, name: r.name, kind: r.kind, block: r.block, window, layout: r.layout, owner: r.owner,
         status: states.taskState, ...states, locationError,
-        task: r.task, summary: result?.text, resultAvailable: Boolean(result), createdAt: r.createdAt, closed: r.closed, exit, artifacts: r.dir };
+        task: r.task, summary: result?.text, resultAvailable: Boolean(result), createdAt: r.createdAt, closed: r.closed, exit, artifacts: r.dir,
+        ...(r.kind === 'agent' ? { followups: mapFollowups(await unreportedFollowups(r.dir)) } : {}) };
     }));
   }
   function actionStatus(ctx, text) {
@@ -687,13 +714,14 @@ export default function adapter(pi, dependencies = {}) {
     };
     tool(
       'subagent',
-      'Launch a bounded task in a persistent interactive Pi terminal in a Rex tab. Result arrives automatically; do not poll. Review the handoff, then promptly call rex_finish unless another agent turn is needed; retained files remain usable for integration and testing. Use separate checkouts for parallel writers.',
+      'Delegate a bounded task to an independent Pi agent in a persistent pane. Reports arrive automatically; do not poll. Use rex_followup for another turn in the same live pane, even while the agent is busy. After reviewing a completed handoff, promptly call rex_finish if no further turn is needed or pending. Use separate checkouts for parallel writers.',
       schema(fields, ['task']),
       (p, ctx, signal) => launch('agent', p, ctx, signal),
       {
-        promptSnippet: 'Delegate a bounded task to an independent Pi agent in a Rex tab; results arrive automatically',
+        promptSnippet: 'Delegate a bounded task to a Pi agent; use rex_followup for another turn with that agent',
         promptGuidelines: [
-          'Use subagent for parallel or isolated investigation and implementation tasks; results arrive automatically, so do not poll.',
+          'Use subagent for parallel or isolated investigation and implementation. Give parallel writers separate checkouts. Reports arrive automatically; do not poll.',
+          'To send the same live agent another message, use rex_followup with its task ID and message text. If it is not listed, find it with tool_search or call it through codemode.',
         ],
       },
     );
@@ -716,21 +744,39 @@ export default function adapter(pi, dependencies = {}) {
     );
     tool(
       'rex_finish',
-      'Promptly close a completed agent/shell block after reviewing its handoff unless further interaction is needed. Files, results and session records remain available for parent integration/testing; do not wait for the overall parent task to end. Requires a completed task and an idle or exited process; rejects BTW and active/failed tasks.',
+      'Close a completed agent or shell block promptly after reviewing its handoff. Requires an idle or exited process and no unreported follow-ups. Not for BTW, active, failed or interrupted tasks. If you need another turn from a live agent, use rex_followup instead. Files, results and session records remain available for integration and testing.',
       schema({ id: string }, ['id']),
       (p, _ctx, signal) => control(p.id, 'finish', signal),
       {
-        promptSnippet: 'Close a completed subagent or shell block after reviewing its handoff',
+        promptSnippet: 'Close a completed agent or shell block after review; use rex_followup instead for another agent turn',
         promptGuidelines: [
-          'After reviewing a completed subagent handoff, promptly call rex_finish unless another turn is needed; files and records remain available afterward.',
+          'After reviewing a completed handoff, promptly call rex_finish unless another turn is needed or a follow-up is still unreported. Do not wait for your own integration, testing or overall task to finish.',
+          'For another turn from a live agent, use rex_followup instead of closing. Wait for automatic reports on pending requests; do not poll or resend them.',
         ],
+      },
+    );
+    tool(
+      'rex_followup',
+      'Queue a message in the inbox of an open, live subagent owned by this session. Send while idle or busy: the agent picks up waiting messages together when idle, without interrupting current work. Each accepted call creates a new request ID, even for identical text. Match each ID to the automatic turn report; do not poll.',
+      schema({
+        id: { type: 'string', description: 'The task ID returned by subagent, not a pane ID or a follow-up request ID.' },
+        text: { type: 'string', description: 'Message for the agent. Include at least one non-whitespace character. Spacing and line breaks are preserved; a leading slash is message text, not a command.' },
+      }, ['id', 'text']),
+      async (p, _ctx, signal) => {
+        if (!p.text.trim()) throw new Error('rex_followup requires message text with at least one non-whitespace character.');
+        return withLayoutLock(root, async () => {
+          signal?.throwIfAborted();
+          const run = await owned(p.id);
+          const request = await writeInput(run.dir, p.text);
+          return { id: run.id, request, status: 'queued', note: 'Queued means the message was written to the inbox, not that the agent has confirmed reading it or replied. Track the returned request ID. The answer arrives automatically in a later agent report listing that ID. Only a completed report counts as an answer. Do not poll or resend while waiting.' };
+        });
       },
     );
     tool('bg_kill', 'Stop an owned background shell task by closing its Rex block.', schema({ id: string }, ['id']), async (p, _ctx, signal) => {
       if ((await owned(p.id)).kind !== 'shell') throw new Error('Not a shell task');
       return control(p.id, 'close', signal);
     });
-    tool('rex_control', 'Focus, interrupt the current Pi turn, or close an owned task block. Close stops the block process. Interrupt uses Escape and is for Pi, not shell jobs.', schema({ id: string, action: { type: 'string', enum: ['focus', 'interrupt', 'close'] } }, ['id', 'action']), (p, _ctx, signal) => control(p.id, p.action, signal));
+    tool('rex_control', 'Focus, interrupt the current Pi turn, or close an owned task block. Close stops the block process. Interrupt uses Escape and is for Pi, not shell jobs.', schema({ id: string, action: { type: 'string', enum: ['focus', 'interrupt', 'close'] } }, ['id', 'action']), (p, _ctx, signal) => control(p.id, p.action, signal, p.action === 'close'));
   }
   tool('rex_tasks', 'Inspect owned tasks, or one task by optional id. Always returns an array. Completion is automatic; do not poll.', schema({ id: string }), status);
   tool('bg_logs', 'Read the last 16 KB of shell output for diagnosis. Returns logAvailable=false when no log exists; agent/BTW results are in rex_tasks. Do not poll for completion.', schema({ id: string }, ['id']), async p => logs(await owned(p.id)));

@@ -27,6 +27,23 @@ export async function reportedRequests(dir) {
   return new Set(reports.flatMap(report => report?.requests || []));
 }
 
+function deriveFollowups(inputs, tracking, reported) {
+  const confirmed = new Set(tracking?.confirmed || []), stuck = new Set(tracking?.stuck || []);
+  return inputs.filter(input => !reported.has(input.id)).map(input => ({
+    request: input.id, state: confirmed.has(input.id) ? 'read' : stuck.has(input.id) ? 'unconfirmed' : 'unread',
+    queuedAt: input.createdAt, text: input.text,
+  }));
+}
+
+export async function unreportedFollowups(dir) {
+  const files = (await readdir(dir)).filter(file => /^input-.*\.json$/.test(file));
+  if (!files.length) return [];
+  const inputs = await Promise.all(files.map(file => readJson(join(dir, file))));
+  inputs.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const [tracking, reported] = await Promise.all([readFollowupTracking(dir), reportedRequests(dir)]);
+  return deriveFollowups(inputs, tracking, reported);
+}
+
 export async function writeInput(dir, text) {
   const files = (await readdir(dir)).filter(file => /^input-.*\.json$/.test(file));
   const inputs = await Promise.all(files.map(file => readJson(join(dir, file))));
