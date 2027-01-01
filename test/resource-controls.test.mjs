@@ -21,7 +21,7 @@ function assertError(action, message) {
   assert.throws(action, { name: 'Error', message });
 }
 
-test('B1: resource controls validate in phases and return only effective resolved fields', async t => {
+test('resource controls validate in phases and return only effective resolved fields', async t => {
   assert.equal(typeof core.resolveSubagentResourceControls, 'function');
   const dir = await temporary(t);
   await mkdir(join(dir, '~'));
@@ -87,7 +87,7 @@ test('B1: resource controls validate in phases and return only effective resolve
   assert.equal(mode, constants.R_OK);
 });
 
-test('B2: resource arguments retain shared launch ordering and stay agent-only', async t => {
+test('resource arguments retain shared launch ordering and stay agent-only', async t => {
   const dir = await temporary(t);
   const extension = fileURLToPath(new URL('../src/index.mjs', import.meta.url));
   const run = { kind: 'agent', runtime: 'direct-pi', name: 'literal $(x)', dir, cwd: dir, piBin: '/fake/pi', model: 'model', thinking: 'low', tools: 'read,bash', noMcp: true };
@@ -119,10 +119,11 @@ test('B2: resource arguments retain shared launch ordering and stay agent-only',
 
   const controlled = { ...run, noSkills: true, skillPaths, noExtensions: true, extensions };
   const expected = [...head, ...flags, ...tail];
-  assert.deepEqual(core.directPiCommand(controlled), ['/usr/bin/env', `PI_REX_RUN_DIR=${dir}`, '/fake/pi', ...expected]);
-  assert.deepEqual(core.launchCommand(controlled, '/runner'), ['/usr/bin/env', `PI_REX_RUN_DIR=${dir}`, '/fake/pi', ...expected]);
+  const runtime = { env: {}, execPath: '/fake/node', versions: { node: '22.0.0' } };
+  assert.deepEqual(core.directPiCommand(controlled, runtime), ['/usr/bin/env', `PI_REX_RUN_DIR=${dir}`, '/fake/pi', ...expected]);
+  assert.deepEqual(core.launchCommand(controlled, '/runner', runtime), ['/usr/bin/env', `PI_REX_RUN_DIR=${dir}`, '/fake/pi', ...expected]);
   const launcher = fileURLToPath(new URL('../src/env-launcher.mjs', import.meta.url));
-  assert.deepEqual(core.launchCommand({ ...controlled, envSocket: '/socket' }, '/runner'), [process.execPath, launcher, '/socket', dir, '/fake/pi', ...expected]);
+  assert.deepEqual(core.launchCommand({ ...controlled, envSocket: '/socket' }, '/runner', runtime), ['/fake/node', launcher, '/socket', dir, '/fake/pi', ...expected]);
   for (const kind of ['btw', 'shell']) {
     assert.deepEqual(core.piArgs({ ...controlled, kind }, extension), core.piArgs({ ...run, kind }, extension));
   }
@@ -141,7 +142,13 @@ const adapterExtension = fileURLToPath(new URL('../src/index.mjs', import.meta.u
 async function adapterFixture(t, { fs = {}, parentLookup = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'rex-controls-'));
   const root = join(dir, 'rex-adapter', 'parent');
-  const previous = { REX_SESSION: process.env.REX_SESSION, REX_BLOCK: process.env.REX_BLOCK };
+  const previous = { REX_SESSION: process.env.REX_SESSION, REX_BLOCK: process.env.REX_BLOCK,
+    PI_REX_RUN_DIR: process.env.PI_REX_RUN_DIR, TERN_PANE: process.env.TERN_PANE, TERM_PROGRAM: process.env.TERM_PROGRAM };
+  delete process.env.REX_SESSION;
+  delete process.env.REX_BLOCK;
+  delete process.env.PI_REX_RUN_DIR;
+  delete process.env.TERN_PANE;
+  delete process.env.TERM_PROGRAM;
   process.env.REX_BLOCK = 'parent-block';
   if (parentLookup) delete process.env.REX_SESSION; else process.env.REX_SESSION = 'rex';
   const events = {}, tools = {}, commands = {}, counts = { parentContext: 0, inspect: 0, open: 0 };
@@ -193,7 +200,7 @@ async function launchAgent(h, controls = {}) {
   return core.readJson(join(result.details.artifacts, 'run.json'));
 }
 
-test('B3: schema, persistent controls and launch isolation', async t => {
+test('schema, persistent controls and launch isolation', async t => {
   const h = await adapterFixture(t);
   const schema = h.tools.subagent.parameters;
   assert.equal(schema.additionalProperties, false);
@@ -278,7 +285,7 @@ test('B3: schema, persistent controls and launch isolation', async t => {
   assert.deepEqual(resourceFields(commandRun), {});
 });
 
-test('B4: invalid resources fail at the tool boundary without side effects', async t => {
+test('invalid resources fail at the tool boundary without side effects', async t => {
   const fs = {};
   const h = await adapterFixture(t, { fs, parentLookup: true });
   const missing = (key, raw) => `${key}[0] ${JSON.stringify(raw)} resolved to ${JSON.stringify(resolve(h.dir, raw))}: path is missing or a symlink is broken; pass an existing path.`;
@@ -352,7 +359,7 @@ test('B4: invalid resources fail at the tool boundary without side effects', asy
   }
 });
 
-test('A5: invalid resources are rejected before parent lookup or pane inspection', async t => {
+test('invalid resources are rejected before parent lookup or pane inspection', async t => {
   const h = await adapterFixture(t, { parentLookup: true });
   const run = await core.prepareRun(h.root, { owner: 'parent', kind: 'agent', name: 'existing', task: 'existing', rexSession: 'rex', block: 'old', layout: { role: 'agents', page: 1, window: 'window' } }, '');
   const before = await readFile(join(run.dir, 'run.json'), 'utf8');
