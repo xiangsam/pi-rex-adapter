@@ -180,7 +180,7 @@ The overview reflects the child's last reported activity. Opening it does not in
 
 | Tool | Parameters and behavior |
 | --- | --- |
-| `subagent` | `task`; optional `name,cwd,model,fork`. Starts an interactive Pi with automatic reports. |
+| `subagent` | `task`; optional `name,cwd,model,fork,systemPrompt,systemPromptFile,appendSystemPrompt,appendSystemPromptFile,contextFiles`. Starts an interactive Pi with automatic reports. |
 | `btw` | Deferred tool. Optional `task,name,cwd,model,thinking,fork,fresh`; omit `task` to focus, supply a question to reuse, or set `fresh:true` to replace with a fresh branch fork. Reports are explicit. |
 | `bg_run` | `command`; optional `name,cwd`. Starts a shell job with automatic completion delivery. |
 | `bg_logs` | `id`. Reads the last 16 KB of shell output. A missing log returns `logAvailable:false` and a note; agent/BTW results are available through `rex_tasks`. |
@@ -189,7 +189,9 @@ The overview reflects the child's last reported activity. Opening it does not in
 | `rex_tasks` | Optional `id` queries one owned task; omit it to list all. Always returns an array. Includes task, process, and block states and the actual window. Failed inspection reports `unverified` with the reason. |
 | `rex_control` | `id,action`, where action is `focus`, `interrupt`, or `close`. |
 
-`fork:false` omits the parent snapshot. `interrupt` sends Escape to Pi and interrupts only its current turn, leaving the interactive session open. Use `bg_kill` or `close` to stop a shell job. Control tools accept only full task UUIDs owned by the current parent session, not arbitrary Rex block IDs.
+The `subagent` tool accepts replacement prompts (`systemPrompt`, `systemPromptFile`) and additions (`appendSystemPrompt`, `appendSystemPromptFile`) as inline text or files. Any supplied replacement or addition suppresses automatic discovery of project and global `APPEND_SYSTEM.md` files. A replacement drops Pi's built-in tool guidance, while context files, skills, and extension sections can remain. `contextFiles:false` disables all `AGENTS.md` and `CLAUDE.md` discovery, including the agent directory and ancestor directories, not just the project directory. `fork:false` separately omits the parent conversation snapshot for `subagent` or `btw`. Relative paths for `systemPromptFile` and `appendSystemPromptFile` resolve from the parent's working directory, even when the child uses another `cwd`; `~` is not expanded. Prompt files are passed as-is, including any frontmatter-like header text. Replacement and addition can be combined, but each must use either inline text or a file, not both. These controls last for the subagent pane's lifetime and survive `/reload`.
+
+`interrupt` sends Escape to Pi and interrupts only its current turn, leaving the interactive session open. Use `bg_kill` or `close` to stop a shell job. Control tools accept only full task UUIDs owned by the current parent session, not arbitrary Rex block IDs.
 
 Inside Rex or Tern, `subagent`, `bg_run`, and `rex_finish` are exposed directly by default and contribute concise Pi `promptSnippet` and `promptGuidelines` entries (steering long-running/timeout shell commands from `bash` to `bg_run`). `btw` and low-frequency diagnostic, log, and control tools use Pi's deferred discovery. If neither `tool_search` nor `codemode` is active, necessary controls are exposed directly while tasks need attention. Outside Rex and Tern, no tools or slash commands are registered at startup; if you resume a session with existing Rex/Tern task history, pending results still deliver automatically and only read-only `rex_tasks` and `bg_logs` are loaded on demand (and hidden again via `exposure: "hidden"` when switching to a plain session). Native Pi tools are unchanged.
 

@@ -136,7 +136,7 @@ BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可
 
 | 工具 | 参数与行为 |
 | --- | --- |
-| `subagent` | `task`，可选 `name,cwd,model,fork`；启动后台 Pi，自动回传 |
+| `subagent` | `task`，可选 `name,cwd,model,fork,systemPrompt,systemPromptFile,appendSystemPrompt,appendSystemPromptFile,contextFiles`；启动后台 Pi，自动回传 |
 | `btw` | deferred 工具；可选 `task,name,cwd,model,thinking,fork,fresh`；`task` 可省略以聚焦，`fresh:true` 重新分叉替换旧侧聊，手动回传 |
 | `bg_run` | `command`，可选 `name,cwd`；启动后台 shell，自动回传 |
 | `bg_logs` | `id`；读取 shell 日志最后 16 KB；无日志时返回 `logAvailable:false` 与说明，agent/BTW 结果通过 `rex_tasks` 查看 |
@@ -145,9 +145,11 @@ BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可
 | `rex_tasks` | 可选 `id` 精确查询所属任务，省略则列出全部，始终返回数组；包含任务、进程、block 状态和实际 window，检查失败显示 unverified 与原因 |
 | `rex_control` | `id,action`；`focus`、`interrupt`、`close` |
 
+`subagent` 的替换提示词（`systemPrompt`、`systemPromptFile`）和追加内容（`appendSystemPrompt`、`appendSystemPromptFile`）都可使用内联文本或文件。提供任一替换或追加内容后，Pi 不再自动发现项目和全局的 `APPEND_SYSTEM.md`。替换会移除 Pi 内置的工具使用指南，但上下文文件、技能和扩展提供的段落仍可保留。`contextFiles:false` 会禁止自动发现所有 `AGENTS.md` 和 `CLAUDE.md` 文件，包括 agent 目录和祖先目录中的文件，不只是项目目录。`fork:false` 是独立控制，`subagent` 或 `btw` 都可用它省略父对话快照。`systemPromptFile` 和 `appendSystemPromptFile` 的相对路径从父会话的工作目录解析，即使子 agent 使用另一个 `cwd` 也是如此；`~` 不会展开。提示词文件按原样传递，包括类似 frontmatter 的头部文本。替换与追加可以组合使用，但各自不能同时提供内联文本和文件。这些控制在子 agent pane 的整个生命周期内有效，`/reload` 后仍然保留。
+
 在 Rex 或 Tern 中仅 `subagent`、`bg_run` 与 `rex_finish` 默认直接暴露给模型，并通过 Pi 的 `promptSnippet` / `promptGuidelines` 写入精简提示（明确引导长耗时、需长 timeout 或后台化的命令改用 `bg_run` 而非 `bash`）。`btw` 与低频诊断/日志/控制工具使用 Pi 的 deferred 按需发现机制；没有启用 `tool_search` 或 `codemode` 的配置，在有待处理任务时才直接暴露必要控制工具。在非 Rex/Tern 终端启动时，不注册任何工具或斜杠命令；如果恢复了带有历史 Rex/Tern 任务记录的会话，未送达的结果仍会自动回传，并仅按需动态加载只读的 `rex_tasks` 与 `bg_logs`（切回普通会话后自动以 `exposure: "hidden"` 隐藏）。不修改 Pi 原生工具。
 
-`fork:false` 不传父上下文。`interrupt` 对 Pi 发送 Escape，仅中断当前 turn；子 agent 与 BTW 均保持交互会话。停止 shell 用 `bg_kill` 或 `close`。控制操作只接受本父 session 登记的完整任务 UUID，不接受任意 Rex block ID。
+`interrupt` 对 Pi 发送 Escape，仅中断当前 turn；子 agent 与 BTW 均保持交互会话。停止 shell 用 `bg_kill` 或 `close`。控制操作只接受本父 session 登记的完整任务 UUID，不接受任意 Rex block ID。
 
 失败或中断的任务保留以便诊断、继续交互；检查结果后，如需关闭，显式调用 `rex_control({id, action: "close"})`。`rex_finish` 仍仅用于 completed 且 idle/已退出的任务；拒绝时会说明当前任务和进程状态，以及显式关闭方式。
 

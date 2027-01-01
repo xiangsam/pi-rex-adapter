@@ -3,7 +3,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Rex, rexExecutable, piExecutable, detectHost, atomicJson, readJson, listRuns, prepareRun,
-  contextSnapshot, cleanupForkSession, tailFile, runStatus, runStates } from './core.mjs';
+  contextSnapshot, cleanupForkSession, tailFile, runStatus, runStates, resolveSubagentPromptControls } from './core.mjs';
 import { Tern, ternExecutable } from './tern.mjs';
 import { offerEnvironment } from './environment.mjs';
 
@@ -353,6 +353,7 @@ export default function adapter(pi, dependencies = {}) {
     if (active.has(name)) throw new Error(`Launch already in progress: ${name}`);
     active.add(name);
     try {
+      const promptControls = kind === 'agent' ? await resolveSubagentPromptControls(params, ctx.cwd) : undefined;
       const client = await rex(host.backend);
       const parent = host.session
         ? { session: host.session, block: host.block }
@@ -376,6 +377,7 @@ export default function adapter(pi, dependencies = {}) {
         ...(btwConfig?.tools ? { tools: btwConfig.tools } : {}),
         ...(btwConfig?.mcp === false ? { noMcp: true } : {}),
         configCwd: ctx.cwd,
+        ...promptControls?.settings,
       };
       options.layout = await choosePlacement(launchRoot, client, options, signal, config.panesPerTab);
       signal.throwIfAborted();
@@ -385,7 +387,7 @@ export default function adapter(pi, dependencies = {}) {
       const context = kind === 'agent' && params.fork !== false
         ? contextSnapshot(ctx.sessionManager.getBranch())
         : '';
-      const run = await prepareRun(launchRoot, options, context, fork);
+      const run = await prepareRun(launchRoot, options, context, fork, promptControls?.prompts);
       let requested = false, offer;
       try {
         signal.throwIfAborted();
@@ -688,7 +690,14 @@ export default function adapter(pi, dependencies = {}) {
     tool(
       'subagent',
       'Launch a bounded task in a persistent interactive Pi terminal in a Rex tab. Result arrives automatically; do not poll. Review the handoff, then promptly call rex_finish unless another agent turn is needed; retained files remain usable for integration and testing. Use separate checkouts for parallel writers.',
-      schema(fields, ['task']),
+      schema({
+        ...fields,
+        systemPrompt: { type: 'string', description: 'Text that replaces the system prompt' },
+        systemPromptFile: { type: 'string', description: 'File whose text replaces the system prompt' },
+        appendSystemPrompt: { type: 'string', description: 'Text appended to the system prompt' },
+        appendSystemPromptFile: { type: 'string', description: 'File whose text is appended to the system prompt' },
+        contextFiles: { type: 'boolean', description: 'Skip AGENTS.md and CLAUDE.md context files when false' },
+      }, ['task']),
       (p, ctx, signal) => launch('agent', p, ctx, signal),
       {
         promptSnippet: 'Delegate a bounded task to an independent Pi agent in a Rex tab; results arrive automatically',
