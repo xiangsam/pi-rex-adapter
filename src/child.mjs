@@ -2,7 +2,7 @@ import { watch } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { atomicJson, readJson, lastAssistant, messageText } from './core.mjs';
+import { atomicJson, readJson, lastAssistant, messageText, INPUT_PROTOCOL } from './core.mjs';
 import { loadConfig } from './config.mjs';
 import { t } from './i18n.mjs';
 import { fit, softBlue } from './overview.mjs';
@@ -118,7 +118,7 @@ export function registerChild(pi, dir) {
     assignment = ['agent', 'btw'].includes(run?.kind) ? run : undefined;
     showAssignment(ctx);
     showState(!ready ? 'launching' : !ctx.isIdle() ? 'running' : result?.status || 'idle');
-    if (run && run.inputProtocol !== 1) { run.inputProtocol = 1; await atomicJson(join(dir, 'run.json'), run); }
+    if (run && run.inputProtocol !== INPUT_PROTOCOL) { run.inputProtocol = INPUT_PROTOCOL; await atomicJson(join(dir, 'run.json'), run); }
     // The initial CLI prompt owns startup. Check queued messages on a later tick.
     try { watcher = watch(dir, (_event, file) => { if (!file || String(file).startsWith('input-')) void receive(); }); watcher.on('error', () => watcher?.close()); } catch {}
     timer = setInterval(() => void receive(), 1000); timer.unref();

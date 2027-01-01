@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { choosePlacement, existingBtw, withLayoutLock } from '../src/layout.mjs';
@@ -42,6 +42,123 @@ async function create(root, client, kind = 'agent', owner = 'owner-123456') {
     await atomicJson(join(run.dir, 'run.json'), run); return run;
   });
 }
+
+function fixedClock(t, initial) {
+  const RealDate = Date;
+  let now = RealDate.parse(initial);
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
+  t.after(() => { globalThis.Date = RealDate; });
+  return value => { now = RealDate.parse(value); };
+}
+
+test('BTW queues after a future input when the clock moves backward', async t => {
+  const root = await temp(t), client = fakeRex(), run = await create(root, client, 'btw');
+  const future = '2035-01-02T00:00:00.000Z';
+  await atomicJson(join(run.dir, 'input-previous.json'), { id: 'previous', text: 'earlier', createdAt: future });
+  fixedClock(t, '2035-01-01T00:00:00.000Z');
+  const inputs = [];
+  for (const text of ['first', 'second']) {
+    const result = await withLayoutLock(root, () => existingBtw(root, client, { rexSession: 'rex', task: text }));
+    inputs.push(await readJson(join(run.dir, `input-${result.request}.json`)));
+  }
+  assert.deepEqual(inputs.map(input => input.text), ['first', 'second']);
+  assert.deepEqual(inputs.map(input => input.createdAt), ['2035-01-02T00:00:00.001Z', '2035-01-02T00:00:00.002Z']);
+});
+
+test('BTW queues successive questions in order within one millisecond', async t => {
+  const root = await temp(t), client = fakeRex(), run = await create(root, client, 'btw');
+  fixedClock(t, '2035-01-01T00:00:00.000Z');
+  const inputs = [];
+  for (const text of ['first', 'second']) {
+    const result = await withLayoutLock(root, () => existingBtw(root, client, { rexSession: 'rex', task: text }));
+    inputs.push(await readJson(join(run.dir, `input-${result.request}.json`)));
+  }
+  assert.deepEqual(inputs.map(input => input.text), ['first', 'second']);
+  assert.deepEqual(inputs.map(input => input.createdAt), ['2035-01-01T00:00:00.000Z', '2035-01-01T00:00:00.001Z']);
+});
+
+for (const protocol of [undefined, 2, 1]) {
+  test(`BTW reuse ${protocol === 1 ? 'accepts' : 'rejects'} protocol ${protocol}`, async t => {
+    const root = await temp(t), client = fakeRex(), run = await create(root, client, 'btw');
+    if (protocol === undefined) delete run.inputProtocol; else run.inputProtocol = protocol;
+    await atomicJson(join(run.dir, 'run.json'), run);
+    const reuse = () => withLayoutLock(root, () => existingBtw(root, client, { rexSession: 'rex', task: 'question' }));
+    if (protocol !== 1) {
+      await assert.rejects(reuse(), /Reload this existing BTW Pi/);
+      assert.deepEqual((await readdir(run.dir)).filter(file => file.startsWith('input-')), []);
+    } else {
+      const result = await reuse();
+      assert.equal((await readJson(join(run.dir, `input-${result.request}.json`))).text, 'question');
+    }
+  });
+}
+
+for (const protocol of [undefined, 1]) {
+  test(`child start ${protocol === 1 ? 'preserves protocol 1 manifest' : 'upgrades a missing protocol'}`, async t => {
+    const root = await temp(t), client = fakeRex(), run = await create(root, client, 'btw');
+    if (protocol === undefined) { delete run.inputProtocol; await atomicJson(join(run.dir, 'run.json'), run); }
+    const manifest = join(run.dir, 'run.json');
+    const before = await readFile(manifest), inode = (await stat(manifest)).ino;
+    const events = {};
+    const ctx = { cwd: root, hasUI: false, isIdle: () => false, sessionManager: { getEntries: () => [], getBranch: () => [] } };
+    registerChild({ on: (name, handler) => { events[name] = handler; }, registerCommand() {} }, run.dir);
+    try { await events.session_start({}, ctx); } finally { events.session_shutdown(); }
+    assert.equal((await readJson(manifest)).inputProtocol, 1);
+    if (protocol === 1) {
+      assert.deepEqual(await readFile(manifest), before);
+      assert.equal((await stat(manifest)).ino, inode);
+    }
+  });
+}
+
+for (const stamps of [['0', '1', 'not a timestamp'], ['not a timestamp']]) {
+  test(`BTW ignores unparseable timestamps beside ${stamps.join(', ')}`, async t => {
+    const root = await temp(t), client = fakeRex(), run = await create(root, client, 'btw');
+    for (const [index, createdAt] of stamps.entries()) {
+      await atomicJson(join(run.dir, `input-old-${index}.json`), { id: `old-${index}`, text: 'old', createdAt });
+    }
+    fixedClock(t, '2035-01-01T00:00:00.000Z');
+    const result = await withLayoutLock(root, () => existingBtw(root, client, { rexSession: 'rex', task: 'new' }));
+    const input = await readJson(join(run.dir, `input-${result.request}.json`));
+    assert.equal(input.createdAt, '2035-01-01T00:00:00.000Z');
+    for (const stamp of stamps.filter(value => value === '0' || value === '1')) assert.ok(input.createdAt.localeCompare(stamp) > 0);
+  });
+}
+
+test('adapter BTW preserves input order after parent restart and clock reversal', async t => {
+  const root = await temp(t), client = fakeRex(), events = {}, tools = {};
+  const previous = { session: process.env.REX_SESSION, block: process.env.REX_BLOCK };
+  process.env.REX_SESSION = 'rex'; process.env.REX_BLOCK = 'parent';
+  t.after(() => {
+    for (const [key, value] of [['REX_SESSION', previous.session], ['REX_BLOCK', previous.block]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  adapter({ on: (name, handler) => { events[name] = handler; }, registerCommand() {}, registerTool: tool => { tools[tool.name] = tool; },
+    getThinkingLevel: () => 'off', sendMessage() {},
+  }, { rex: client });
+  const ctx = { cwd: root, hasUI: false, isIdle: () => false, sessionManager: {
+    getSessionDir: () => root, getSessionId: () => 'owner', getEntries: () => [], getBranch: () => [],
+  } };
+  t.after(() => events.session_shutdown());
+  const setClock = fixedClock(t, '2035-01-01T00:00:00.000Z');
+  await events.session_start({}, ctx);
+  const launch = task => tools.btw.execute('call', { task }, undefined, undefined, ctx);
+  const initial = await launch('initial');
+  const first = await launch('first');
+  assert.equal(initial.isError, undefined); assert.equal(first.isError, undefined);
+  await events.session_start({}, ctx);
+  setClock('2034-12-31T23:59:59.000Z');
+  const second = await launch('second');
+  assert.equal(second.isError, undefined);
+  assert.equal(second.details.id, initial.details.id);
+  const inputs = await Promise.all([first, second].map(result => readJson(join(initial.details.artifacts, `input-${result.details.request}.json`))));
+  assert.deepEqual(inputs.map(input => input.text), ['first', 'second']);
+  assert.deepEqual(inputs.map(input => input.createdAt), ['2035-01-01T00:00:00.000Z', '2035-01-01T00:00:00.001Z']);
+});
 
 test('concurrent agents fill two-pane groups; jobs and parent sessions have separate groups', async t => {
   const root = await temp(t), client = fakeRex();

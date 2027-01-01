@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import adapter from '../src/index.mjs';
@@ -58,6 +58,11 @@ async function task(root, kind, status = 'completed') {
   else await atomicJson(join(run.dir, 'activity.json'), { task: status, process: status === 'running' ? 'running' : 'idle' });
   return run;
 }
+
+test('syntax check includes the inbox module', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.match(pkg.scripts.check, /node --check src\/inbox\.mjs(?:\s|$)/);
+});
 
 test('main-page widget shows active agents and shell tasks only; can hide and restore across reload', async t => {
   const h = await fixture(t);
