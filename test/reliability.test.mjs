@@ -874,25 +874,46 @@ test('fresh child attributes durable confirmed request without session entries',
 });
 
 test('settled handler hold attributes a waiting input to the next turn', async t => {
-  const h = await childFixture(t);
-  await h.events.session_start({}, h.ctx);
-  let release;
+  const dir = await mkdtemp(join(tmpdir(), 'rex-settle-'));
+  const handlers = {}, entries = [], queued = [];
+  let release, dispatching = false;
   const held = new Promise(resolve => { release = resolve; });
-  const earlierHandler = (async () => { await held; })();
+  const ctx = { cwd: dir, hasUI: false, isIdle: () => true, sessionManager: {
+    getEntries: () => entries, getBranch: () => [{ type: 'message' }],
+  } };
+  const pi = { on: (name, handler) => { (handlers[name] ||= []).push(handler); }, registerCommand() {},
+    appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
+    sendUserMessage: (text, options) => { assert.equal(dispatching, true); queued.push({ text, options }); },
+  };
+  pi.on('agent_settled', async () => { await held; });
+  await atomicJson(join(dir, 'run.json'), { kind: 'agent', interactive: true, inputProtocol: 1, cwd: dir });
+  registerChild(pi, dir);
+  async function dispatch(name, event = {}) {
+    if (name === 'agent_settled') dispatching = true;
+    for (const handler of handlers[name] || []) await handler(event, ctx);
+    if (name === 'agent_settled') {
+      dispatching = false;
+      for (const message of queued.splice(0)) {
+        await dispatch('agent_start');
+        entries.push({ type: 'message', message: { role: 'user', content: message.text } });
+        await dispatch('message_end', { message: { role: 'user', content: message.text } });
+      }
+    }
+  }
+  t.after(async () => { release(); await dispatch('session_shutdown'); await rm(dir, { recursive: true, force: true }); });
+  await dispatch('session_start');
+  const settling = dispatch('agent_settled');
   try {
-    await queueChildInput(h.dir, 'one');
-    await until(() => h.sent.length === 1);
+    await queueChildInput(dir, 'one');
     await delay(1100);
-    assert.ok(h.entries.some(entry => entry.customType === 'rex_input_attempt'));
-    const settling = h.events.agent_settled({}, h.ctx);
-    await settling;
-    assert.deepEqual((await childTurns(h.dir))[0].requests, []);
-    release(); await earlierHandler;
-    await h.events.agent_start();
-    storeChildMessage(h, 'one');
-    await until(() => h.entries.some(entry => entry.customType === 'rex_input'));
-    await h.events.agent_settled({}, h.ctx);
-    assert.deepEqual((await childTurns(h.dir)).sort((a, b) => a.sequence - b.sequence).map(report => report.requests), [[], ['one']]);
+    await until(() => entries.some(entry => entry.customType === 'rex_input_attempt'));
+    assert.deepEqual((await childTurns(dir)), []);
+    assert.deepEqual(queued, [{ text: 'one', options: { expandPromptTemplates: false } }]);
+    release(); await settling;
+    assert.deepEqual((await childTurns(dir))[0].requests, []);
+    await until(() => entries.some(entry => entry.customType === 'rex_input'));
+    await dispatch('agent_settled');
+    assert.deepEqual((await childTurns(dir)).sort((a, b) => a.sequence - b.sequence).map(report => report.requests), [[], ['one']]);
   } finally { release(); }
 });
 
@@ -1573,6 +1594,170 @@ test('own agent close returns an empty discard list when nothing remains', async
   assert.equal(result.isError, undefined);
   assert.deepEqual(result.details.discarded, []);
   assert.equal((await readJson(join(run.dir, 'run.json'))).followupDiscarded, undefined);
+});
+
+for (const kind of ['rex_followup', 'btw']) test(`aborted ${kind} does not commit input while reading the inbox`, { timeout: 10000 }, async t => {
+  inRex(t);
+  const h = await fixture(t, { process: async () => ({ last_exit: null }), inspect: async () => ({ window: 'window' }) });
+  const run = await prepareRun(h.root, { kind: kind === 'btw' ? 'btw' : 'agent', task: 'work', block: 'block', rexSession: 'rex', cwd: h.dir }, '');
+  await atomicJson(join(run.dir, 'followups.json'), tracking());
+  await h.events.session_start({}, h.ctx);
+  const path = join(run.dir, 'input-held.json'), controller = new AbortController();
+  let fd;
+  try {
+    execFileSync('mkfifo', [path]);
+    const pending = kind === 'btw' ? h.call('btw', { task: 'question' }, controller.signal)
+      : h.call('rex_followup', { id: run.id, text: 'question' }, controller.signal);
+    fd = await fifoWriter(path);
+    controller.abort();
+    writeSync(fd, JSON.stringify({ id: 'held', text: 'old', createdAt: '1' })); closeSync(fd); fd = undefined;
+    const result = await pending;
+    assert.equal(result.isError, true);
+    assert.match(result.details.error, /abort/i);
+    assert.deepEqual((await readdir(run.dir)).filter(name => name.startsWith('input-')), ['input-held.json']);
+  } finally { if (fd !== undefined) { writeSync(fd, '{}'); closeSync(fd); } unblockFifo(path); }
+});
+
+test('partial scan holds higher sequence until lower sequence has been read', { timeout: 10000 }, async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work' }, '');
+  await h.events.session_start({}, h.ctx);
+  const paths = ['turn-a.json', 'turn-z.json'];
+  for (const name of paths) await writeFile(join(run.dir, name), '{}');
+  const ordered = (await readdir(run.dir)).filter(name => paths.includes(name));
+  await atomicJson(join(run.dir, ordered[0]), { sequence: 200, status: 'completed', text: 'later' });
+  const held = join(run.dir, ordered[1]);
+  await replaceWithFifo(held);
+  let fd;
+  try {
+    h.boundary();
+    fd = await fifoWriter(held);
+    assert.equal(h.boundary(), undefined);
+    await rm(held);
+    await atomicJson(held, { sequence: 100, status: 'completed', text: 'earlier' });
+    writeSync(fd, JSON.stringify({ sequence: 100, status: 'completed', text: 'earlier' })); closeSync(fd); fd = undefined;
+    let batch;
+    await until(() => Boolean(batch = h.boundary()));
+    assert.deepEqual(batch.entries[0].details.results.map(item => item.order), [100, 200]);
+  } finally { if (fd !== undefined) { writeSync(fd, '{}'); closeSync(fd); } unblockFifo(held); }
+});
+
+test('close during receipt read suppresses stale stuck notice', { timeout: 10000 }, async t => {
+  inRex(t); const h = await fixture(t, { control: async () => {} });
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work', block: 'block' }, '');
+  await h.events.session_start({}, h.ctx);
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one']));
+  const held = join(run.dir, 'turn-held.json'), trackPath = join(run.dir, 'followups.json');
+  let fd, trackingFd;
+  try {
+    execFileSync('mkfifo', [held]);
+    h.boundary();
+    fd = await fifoWriter(held);
+    writeSync(fd, '{}'); closeSync(fd); fd = undefined;
+    fd = await fifoWriter(held);
+    await rm(held);
+    await atomicJson(held, { sequence: 1, status: 'completed', text: 'turn' });
+    const closed = await h.call('rex_control', { id: run.id, action: 'close' });
+    assert.deepEqual(closed.details.discarded.map(item => item.request), ['one']);
+    await replaceWithFifo(trackPath);
+    writeSync(fd, JSON.stringify({ sequence: 1, status: 'completed', text: 'turn' })); closeSync(fd); fd = undefined;
+    trackingFd = await fifoWriter(trackPath);
+    const batch = h.boundary();
+    assert.ok(batch.entries[0].details.receipts.includes(`${run.id}/turn-held.json`));
+    assert.equal(batch.entries[0].details.receipts.includes(`${run.id}/followup-stuck/one`), false);
+  } finally {
+    if (fd !== undefined) { writeSync(fd, '{}'); closeSync(fd); }
+    if (trackingFd !== undefined) { writeSync(trackingFd, JSON.stringify(tracking([], ['one']))); closeSync(trackingFd); }
+    unblockFifo(held); unblockFifo(trackPath);
+  }
+});
+
+test('shutdown confirms a stored user message before the deferred message handler', async t => {
+  const h = await childFixture(t);
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'one');
+  await until(() => h.sent.length === 1);
+  storeChildMessage(h, 'one');
+  await h.events.session_shutdown();
+  assert.deepEqual((await readJson(join(h.dir, 'followups.json'))).confirmed, ['one']);
+});
+
+test('fresh child does not replay a reported input after its confirmation write failed', async t => {
+  const h = await childFixture(t), path = join(h.dir, 'followups.json');
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'one');
+  await until(() => h.sent.length === 1);
+  await writeFile(path, '{');
+  storeChildMessage(h, 'one');
+  await h.events.agent_settled({}, h.ctx);
+  assert.deepEqual((await childTurns(h.dir))[0].requests, ['one']);
+  await h.events.session_shutdown();
+  await atomicJson(path, tracking());
+  const events = {}, entries = [], sent = [];
+  registerChild({ on: (name, handler) => { events[name] = handler; }, registerCommand() {},
+    appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
+    sendUserMessage: text => sent.push(text),
+  }, h.dir);
+  const ctx = { ...h.ctx, sessionManager: { getEntries: () => entries, getBranch: () => [{ type: 'message' }] } };
+  t.after(async () => { await events.session_shutdown(); });
+  await events.session_start({}, ctx);
+  assert.deepEqual((await readJson(path)).confirmed, ['one']);
+  await delay(1200);
+  assert.deepEqual(sent, []);
+});
+
+test('child refreshes reported requests before picking up waiting input', async t => {
+  const h = await childFixture(t);
+  let idle = false;
+  h.ctx.isIdle = () => idle;
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'one');
+  await atomicJson(join(h.dir, 'turn-other.json'), { requests: ['one'] });
+  idle = true;
+  await until(async () => (await readJson(join(h.dir, 'followups.json'))).confirmed.includes('one'));
+  await delay(1100);
+  assert.deepEqual(h.sent, []);
+});
+
+for (const kind of ['agent', 'btw']) test(`${kind} holds input when tracking breaks after startup and recovers`, async t => {
+  const h = await childFixture(t, { kind, hasUI: true }), path = join(h.dir, 'followups.json');
+  await h.events.session_start({}, h.ctx);
+  await writeFile(path, '{');
+  await queueChildInput(h.dir, 'one', 'waiting');
+  await delay(1200);
+  assert.deepEqual(h.sent, []);
+  assert.ok(h.notices.some(([message]) => message.startsWith('Rex input:')));
+  await rm(path);
+  await until(() => h.sent.length === 1);
+  assert.equal(h.sent[0].text, 'waiting');
+});
+
+test('synchronous attempt entry failure releases input for retry', async t => {
+  const h = await childFixture(t, { hasUI: true });
+  const append = h.pi.appendEntry;
+  let first = true;
+  h.pi.appendEntry = (type, data) => {
+    if (type === 'rex_input_attempt' && first) { first = false; throw new Error('entry failed'); }
+    append(type, data);
+  };
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'one');
+  await until(() => h.notices.some(([message]) => message.includes('entry failed')));
+  await until(() => h.sent.length === 1);
+  assert.equal(h.sent[0].text, 'one');
+});
+
+for (const hasUI of [false, true]) test(`synchronous send failure remains stuck without retry (UI ${hasUI})`, { timeout: 16000 }, async t => {
+  const h = await childFixture(t, { hasUI });
+  let calls = 0;
+  h.pi.sendUserMessage = () => { calls++; throw new Error('send failed'); };
+  await h.events.session_start({}, h.ctx);
+  await queueChildInput(h.dir, 'one');
+  await until(() => calls === 1);
+  await delay(10500);
+  assert.equal(calls, 1);
+  assert.deepEqual(await readJson(join(h.dir, 'followups.json')), tracking([], ['one']));
 });
 
 async function runnerFixture(t, task) {

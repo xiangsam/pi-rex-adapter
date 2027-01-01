@@ -48,8 +48,10 @@ export async function unreportedFollowups(dir) {
   return deriveFollowups(inputs, tracking, reported);
 }
 
-export async function writeInput(dir, text) {
+export async function writeInput(dir, text, signal) {
+  signal?.throwIfAborted();
   const stamps = (await readInputs(dir)).map(input => Date.parse(input?.createdAt)).filter(Number.isFinite);
+  signal?.throwIfAborted();
   const last = stamps.length ? stamps.reduce((max, stamp) => Math.max(max, stamp)) : 0;
   const id = randomUUID();
   await atomicJson(join(dir, `input-${id}.json`), { id, text, createdAt: new Date(Math.max(Date.now(), last + 1)).toISOString() });

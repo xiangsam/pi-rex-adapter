@@ -15,9 +15,9 @@ export function registerChild(pi, dir) {
   const ui = (key, values) => t(language, key, values);
   const accepted = new Set(), stuck = new Set();
   let dirty = false, writing = false, writes = Promise.resolve();
-  function writeTracking() {
+  function writeTracking(force = false) {
     const pending = writes.then(async () => {
-      if (!dirty) return;
+      if (!dirty && !force) return;
       dirty = false; writing = true;
       try {
         const record = await writeFollowupTracking(dir, { confirmed: [...accepted], stuck: [...stuck] });
@@ -92,15 +92,20 @@ export function registerChild(pi, dir) {
       await writeTracking();
       if (!ready || attempt || !ctx.isIdle()) return;
       const files = (await readdir(dir)).filter(f => /^input-.*\.json$/.test(f) && !accepted.has(f.slice(6, -5)));
+      if (files.length) {
+        for (const id of await reportedRequests(dir)) if (!accepted.has(id)) { accepted.add(id); dirty = true; }
+      }
       const requests = (await Promise.all(files.map(file => readJson(join(dir, file)))))
         .filter(r => r && !accepted.has(r.id))
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      if (!requests.length || epoch !== generation || !ctx.isIdle() || dirty || writing) return;
-      attempt = { ids: requests.map(r => r.id), text: requests.map(r => r.text).join('\n\n') };
-      pi.appendEntry('rex_input_attempt', attempt);
+      if (!requests.length) { if (dirty) await writeTracking(); return; }
+      await writeTracking(true);
+      if (epoch !== generation || attempt || !ready || !ctx.isIdle() || dirty || writing) return;
+      const next = { ids: requests.map(r => r.id), text: requests.map(r => r.text).join('\n\n') };
+      pi.appendEntry('rex_input_attempt', next);
+      attempt = next;
       // Do not blindly retry an ambiguous void call: slow auth/input hooks may still
       // be in flight. Unconfirmed requests remain on disk and retry on /reload.
-      pi.sendUserMessage(attempt.text, { expandPromptTemplates: false });
       noticeTimer = setTimeout(() => {
         if (epoch !== generation) return;
         confirmInputs(ctx);
@@ -111,6 +116,7 @@ export function registerChild(pi, dir) {
         }
       }, 10000);
       noticeTimer.unref();
+      pi.sendUserMessage(attempt.text, { expandPromptTemplates: false });
     } catch (error) {
       if (epoch === generation && ctx.hasUI) ctx.ui.notify(`Rex input: ${error.message}`, 'error');
     } finally { reading = false; }
@@ -139,6 +145,9 @@ export function registerChild(pi, dir) {
     const result = await readJson(join(dir, 'result.json'));
     if (epoch !== generation) return;
     lastSequence = result?.sequence || 0;
+    try {
+      for (const id of await reportedRequests(dir)) if (!accepted.has(id)) { accepted.add(id); dirty = true; }
+    } catch {}
     try { await writeTracking(); } catch {}
     if (epoch !== generation) return;
     ready = Boolean(result) || ownBranch(ctx, run).some(entry => entry.type === 'message');
@@ -150,7 +159,12 @@ export function registerChild(pi, dir) {
     try { watcher = watch(dir, (_event, file) => { if (!file || String(file).startsWith('input-')) void receive(); }); watcher.on('error', () => watcher?.close()); } catch {}
     timer = setInterval(() => void receive(), 1000); timer.unref();
   });
-  pi.on('session_shutdown', async () => { stop(); await writes; });
+  pi.on('session_shutdown', async () => {
+    if (context) confirmInputs(context);
+    stop();
+    if (dirty) void writeTracking().catch(() => {});
+    await writes;
+  });
   pi.on('message_end', event => {
     if (event.message?.role === 'user') setTimeout(() => { if (context) confirmInputs(context); }, 0);
   });

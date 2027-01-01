@@ -61,7 +61,7 @@ export async function existingBtw(root, client, options) {
         throw new Error('Existing BTW uses another cwd/model. Close it or use /btw --new (fresh: true) to start a new conversation.');
       }
       signal?.throwIfAborted();
-      const request = await writeInput(run.dir, options.task);
+      const request = await writeInput(run.dir, options.task, signal);
       return { id: run.id, block: run.block, window: run.window, reused: true, request, status: 'queued', artifacts: run.dir };
     }
     await client.control(run, 'focus', signal);
