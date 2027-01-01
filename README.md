@@ -180,7 +180,7 @@ The overview reflects the child's last reported activity. Opening it does not in
 
 | Tool | Parameters and behavior |
 | --- | --- |
-| `subagent` | `task`; optional `name,cwd,model,fork`. Starts an interactive Pi with automatic reports. |
+| `subagent` | `task`; optional `name,cwd,model,fork,thinking,tools,excludeTools,mcp`. Starts an interactive Pi with automatic reports. |
 | `btw` | Deferred tool. Optional `task,name,cwd,model,thinking,fork,fresh`; omit `task` to focus, supply a question to reuse, or set `fresh:true` to replace with a fresh branch fork. Reports are explicit. |
 | `bg_run` | `command`; optional `name,cwd`. Starts a shell job with automatic completion delivery. |
 | `bg_logs` | `id`. Reads the last 16 KB of shell output. A missing log returns `logAvailable:false` and a note; agent/BTW results are available through `rex_tasks`. |
@@ -188,6 +188,10 @@ The overview reflects the child's last reported activity. Opening it does not in
 | `rex_finish` | `id`. Closes a completed, idle or exited task after review; retains records. |
 | `rex_tasks` | Optional `id` queries one owned task; omit it to list all. Always returns an array. Includes task, process, and block states and the actual window. Failed inspection reports `unverified` with the reason. |
 | `rex_control` | `id,action`, where action is `focus`, `interrupt`, or `close`. |
+
+`subagent` also accepts four optional launch controls. `thinking` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; omit it to inherit the parent's level. Pi gives the resulting `--thinking` value precedence over a `model`'s `:level` suffix, including when the level is inherited, and clamps it to the model's capabilities. `tools` and `excludeTools` are non-empty arrays of plain tool names or `*` patterns, without `+` or `-` prefixes. Commas split entries, blank entries are dropped, and unknown names pass through to Pi without adapter validation. Omitting a list omits that restriction; when both are present, Pi applies `excludeTools` last. Set `mcp:false` to pass `--no-mcp`; `true` or omission leaves Pi's MCP behavior unchanged. These controls last for the child process's lifetime, including follow-up turns in the same pane; a later turn does not change its launch flags.
+
+An allowlist can leave MCP tools reachable. Unless a `tools` entry starts with `mcp__`, Pi retains MCP tools, and they can remain reachable through `codemode` or `tool_search` when those tools are allowed. For example, `tools: ["read", "grep"], mcp:false` combines an allowlist with built-in MCP disabled. `--no-mcp` affects only Pi's built-in MCP; it does not disable a replacement MCP extension. Tool selection is process configuration, not a security sandbox.
 
 `fork:false` omits the parent snapshot. `interrupt` sends Escape to Pi and interrupts only its current turn, leaving the interactive session open. Use `bg_kill` or `close` to stop a shell job. Control tools accept only full task UUIDs owned by the current parent session, not arbitrary Rex block IDs.
 

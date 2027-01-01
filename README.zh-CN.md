@@ -136,7 +136,7 @@ BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可
 
 | 工具 | 参数与行为 |
 | --- | --- |
-| `subagent` | `task`，可选 `name,cwd,model,fork`；启动后台 Pi，自动回传 |
+| `subagent` | `task`，可选 `name,cwd,model,fork,thinking,tools,excludeTools,mcp`；启动后台 Pi，自动回传 |
 | `btw` | deferred 工具；可选 `task,name,cwd,model,thinking,fork,fresh`；`task` 可省略以聚焦，`fresh:true` 重新分叉替换旧侧聊，手动回传 |
 | `bg_run` | `command`，可选 `name,cwd`；启动后台 shell，自动回传 |
 | `bg_logs` | `id`；读取 shell 日志最后 16 KB；无日志时返回 `logAvailable:false` 与说明，agent/BTW 结果通过 `rex_tasks` 查看 |
@@ -146,6 +146,10 @@ BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可
 | `rex_control` | `id,action`；`focus`、`interrupt`、`close` |
 
 在 Rex 或 Tern 中仅 `subagent`、`bg_run` 与 `rex_finish` 默认直接暴露给模型，并通过 Pi 的 `promptSnippet` / `promptGuidelines` 写入精简提示（明确引导长耗时、需长 timeout 或后台化的命令改用 `bg_run` 而非 `bash`）。`btw` 与低频诊断/日志/控制工具使用 Pi 的 deferred 按需发现机制；没有启用 `tool_search` 或 `codemode` 的配置，在有待处理任务时才直接暴露必要控制工具。在非 Rex/Tern 终端启动时，不注册任何工具或斜杠命令；如果恢复了带有历史 Rex/Tern 任务记录的会话，未送达的结果仍会自动回传，并仅按需动态加载只读的 `rex_tasks` 与 `bg_logs`（切回普通会话后自动以 `exposure: "hidden"` 隐藏）。不修改 Pi 原生工具。
+
+`subagent` 还支持四个可选的启动控制项。`thinking` 可取 `off`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`；省略时继承父会话的等级。Pi 会让最终传入的 `--thinking` 优先于 `model` 的 `:level` 后缀（包括继承的等级），并将该等级限制在模型能力支持的范围内。`tools` 与 `excludeTools` 都是非空字符串数组，元素使用不带 `+` 或 `-` 前缀的工具名或 `*` 模式。逗号会拆分元素，空白项会被丢弃，未知名称则不经 adapter 校验直接交给 Pi。省略任一列表即不施加对应限制；两者同时提供时，Pi 最后应用 `excludeTools`。`mcp:false` 会传入 `--no-mcp`；设为 `true` 或省略时保持 Pi 原有的 MCP 行为。这些控制项在子进程的整个生命周期内有效，包括同一 pane 中的后续轮次；后续轮次不会改变启动参数。
+
+仅设置 allowlist 不一定会隔绝 MCP 工具。只要 `tools` 中没有以 `mcp__` 开头的元素，Pi 就会保留 MCP 工具；如果允许 `codemode`，这些工具仍可经它调用，如果允许 `tool_search`，则仍可经它加载。例如，`tools: ["read", "grep"], mcp:false` 会同时设置 allowlist 并关闭内置 MCP。`--no-mcp` 只影响 Pi 内置的 MCP，不会禁用替代它的 MCP 扩展。工具选择只是进程配置，不构成安全沙箱。
 
 `fork:false` 不传父上下文。`interrupt` 对 Pi 发送 Escape，仅中断当前 turn；子 agent 与 BTW 均保持交互会话。停止 shell 用 `bg_kill` 或 `close`。控制操作只接受本父 session 登记的完整任务 UUID，不接受任意 Rex block ID。
 
