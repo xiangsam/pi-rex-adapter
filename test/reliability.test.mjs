@@ -464,6 +464,135 @@ async function childTurns(dir) {
   return Promise.all((await readdir(dir)).filter(name => /^turn-.*\.json$/.test(name)).map(name => readJson(join(dir, name))));
 }
 
+async function roundTripFixture(t) {
+  inRex(t);
+  const parent = await fixture(t, { process: async () => ({}), inspect: async () => ({ window: 'window' }) });
+  const run = await prepareRun(parent.root, { kind: 'agent', name: 'worker', task: 'work', block: 'block', rexSession: 'rex', cwd: parent.dir }, '');
+  await atomicJson(join(run.dir, 'result.json'), { status: 'completed', text: 'prior', sequence: Date.now() - 100 });
+  const events = {}, entries = [], sent = [];
+  let idle = true;
+  const ctx = { cwd: parent.dir, hasUI: false, isIdle: () => idle,
+    sessionManager: { getEntries: () => entries, getBranch: () => entries } };
+  registerChild({ on: (name, handler) => { events[name] = handler; }, registerCommand() {},
+    appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
+    sendUserMessage: (text, options) => sent.push({ text, options }),
+  }, run.dir);
+  t.after(async () => { await events.session_shutdown(); });
+  await events.session_start({}, ctx);
+  await parent.events.session_start({}, parent.ctx);
+  return { parent, run, events, entries, sent, ctx, setIdle: value => { idle = value; } };
+}
+async function settleRoundTrip(h, text) {
+  h.entries.push({ type: 'message', message: { role: 'user', content: text } });
+  h.events.message_end({ message: { role: 'user', content: text } });
+  h.entries.push({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'child answer' }] } });
+  await h.events.agent_settled({ aborted: false }, h.ctx);
+}
+async function roundTripDelivery(h) {
+  let batch;
+  await until(() => Boolean(batch = h.parent.boundary()));
+  return batch.entries[0];
+}
+
+test('real adapter and child round trip exact whitespace for single and busy messages', async t => {
+  const h = await roundTripFixture(t), single = '  first\n  indented\n';
+  const first = await h.parent.call('rex_followup', { id: h.run.id, text: single });
+  assert.equal(first.details.status, 'queued');
+  assert.equal((await readJson(join(h.run.dir, `input-${first.details.request}.json`))).text, single);
+  await until(() => h.sent.length === 1);
+  assert.equal(h.sent[0].text, single);
+  await settleRoundTrip(h, single);
+  await until(async () => (await readJson(join(h.run.dir, 'followups.json'))).confirmed.includes(first.details.request));
+  const delivery = await roundTripDelivery(h);
+  assert.match(delivery.content, new RegExp(first.details.request));
+  h.parent.entries.push(delivery);
+  h.setIdle(false);
+  const one = '  next\n', two = '\n  last\n';
+  const a = await h.parent.call('rex_followup', { id: h.run.id, text: one });
+  const b = await h.parent.call('rex_followup', { id: h.run.id, text: two });
+  assert.equal((await readJson(join(h.run.dir, `input-${a.details.request}.json`))).text, one);
+  assert.equal((await readJson(join(h.run.dir, `input-${b.details.request}.json`))).text, two);
+  await delay(1100);
+  assert.equal(h.sent.length, 1);
+  h.setIdle(true);
+  await until(() => h.sent.length === 2);
+  assert.equal(h.sent[1].text, `${one}\n\n${two}`);
+  await settleRoundTrip(h, h.sent[1].text);
+  const next = await roundTripDelivery(h);
+  assert.match(next.content, new RegExp(a.details.request)); assert.match(next.content, new RegExp(b.details.request));
+});
+
+test('slash follow-up reaches child unchanged without template expansion', async t => {
+  const h = await roundTripFixture(t), text = '/review\n  indented\n';
+  const result = await h.parent.call('rex_followup', { id: h.run.id, text });
+  assert.equal(result.details.status, 'queued');
+  assert.equal((await readJson(join(h.run.dir, `input-${result.details.request}.json`))).text, text);
+  await until(() => h.sent.length === 1);
+  assert.equal(h.sent[0].text, text); assert.equal(h.sent[0].options.expandPromptTemplates, false);
+});
+
+test('busy combined follow-up produces one later receipt in order', async t => {
+  const h = await roundTripFixture(t);
+  h.setIdle(false);
+  const a = await h.parent.call('rex_followup', { id: h.run.id, text: ' first\n' });
+  const b = await h.parent.call('rex_followup', { id: h.run.id, text: ' second\n' });
+  await delay(1100);
+  assert.equal(h.sent.length, 0);
+  h.entries.push({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'earlier turn' }] } });
+  await h.events.agent_settled({ aborted: false }, h.ctx);
+  const earlier = await roundTripDelivery(h);
+  h.parent.entries.push(earlier);
+  h.setIdle(true);
+  await until(() => h.sent.length === 1);
+  assert.equal(h.sent[0].text, ' first\n\n\n second\n');
+  await settleRoundTrip(h, h.sent[0].text);
+  const later = await roundTripDelivery(h);
+  assert.equal(earlier.details.receipts.length, 1); assert.equal(later.details.receipts.length, 1);
+  assert.ok(earlier.details.results[0].order < later.details.results[0].order);
+  const turns = (await childTurns(h.run.dir)).sort((x, y) => x.sequence - y.sequence);
+  assert.equal(turns.length, 2);
+  assert.deepEqual(turns[0].requests, []);
+  assert.deepEqual(turns[1].requests, [a.details.request, b.details.request]);
+  assert.match(later.content, new RegExp(a.details.request)); assert.match(later.content, new RegExp(b.details.request));
+});
+
+test('outside-host handoff includes unreported state without naming tools', async t => {
+  const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'], previous = keys.map(key => process.env[key]);
+  for (const key of keys) delete process.env[key];
+  t.after(() => { for (const [i, key] of keys.entries()) if (previous[i] !== undefined) process.env[key] = previous[i]; });
+  const h = await fixture(t), run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /one \(unread\)/); assert.doesNotMatch(content, /rex_finish|rex_followup/);
+});
+
+test('outside-host failed handoff preserves text without naming tools', async t => {
+  const keys = ['REX_SESSION', 'REX_BLOCK', 'TERN_PANE', 'TERM_PROGRAM'], previous = keys.map(key => process.env[key]);
+  for (const key of keys) delete process.env[key];
+  t.after(() => { for (const [i, key] of keys.entries()) if (previous[i] !== undefined) process.env[key] = previous[i]; });
+  const h = await fixture(t), run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'failed', text: 'FAILED BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /FAILED BODY/); assert.doesNotMatch(content, /rex_finish|rex_followup/);
+});
+
+test('task manager shows finish refusal for unread request in state form', async t => {
+  inRex(t);
+  const h = await fixture(t, { control: async () => {} });
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work', block: 'block' }, '');
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'completed', process: 'idle' });
+  await atomicJson(join(run.dir, 'result.json'), { status: 'completed', text: 'done' });
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await h.events.session_start({}, h.ctx);
+  const screens = [];
+  overlays(h, [['down', 'confirm'], ['down', 'down', 'confirm'], ['cancel'], ['cancel'], ['cancel']], screens);
+  await h.commands['rex-tasks'].handler('', h.ctx);
+  assert.match(screens.join('\n'), /one \(unread\)/);
+});
+
 test('tracking helpers preserve unsupported and malformed records and union confirmations', async t => {
   const h = await childFixture(t);
   const { readFollowupTracking, writeFollowupTracking } = await import('../src/inbox.mjs');

@@ -288,6 +288,66 @@ test('compact theme uses desaturated blue title/rules and muted one-line task te
   assert.doesNotMatch(noCmd.join('\n'), /\/rex-tasks/);
 });
 
+for (const status of ['completed', 'failed', 'interrupted']) test(`turn handoff orders consumed requests for ${status}`, async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent', status);
+  await atomicJson(join(run.dir, 'turn-one.json'), { status, text: 'REPORT BODY', requests: ['request-one'] });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.ok(content.indexOf('request-one') > content.indexOf(`: ${status}`));
+  assert.ok(content.indexOf('request-one') < content.indexOf('REPORT BODY'));
+  assert.match(content, new RegExp(`consumed by this turn \\(${status}`));
+  assert.match(content, /rex_followup/);
+  if (status === 'completed') assert.match(content, /rex_finish/);
+  else assert.doesNotMatch(content, /rex_finish/);
+});
+
+test('turn handoff places two unreported IDs before previews and text without finish guidance', async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent');
+  for (const id of ['one', 'two']) await atomicJson(join(run.dir, `input-${id}.json`), { id, text: `preview-${id}`, createdAt: id });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.ok(content.indexOf('one (unread)') > 0);
+  assert.ok(content.indexOf('two (unread)') > content.indexOf('one (unread)'));
+  assert.ok(content.indexOf('two (unread)') < content.indexOf('preview-one'));
+  assert.ok(content.indexOf('two (unread)') < content.indexOf('REPORT BODY'));
+  assert.doesNotMatch(content, /rex_finish|rex_followup/);
+});
+
+test('failed live handoff includes unreported state and follow-up guidance', async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent', 'failed');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'preview', createdAt: '1' });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'failed', text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /one \(unread\)/); assert.match(content, /rex_followup/); assert.doesNotMatch(content, /rex_finish/);
+});
+
+test('exited completed handoff offers finish but not follow-up', async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent');
+  await atomicJson(join(run.dir, 'exit.json'), { code: 0 });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /rex_finish/); assert.doesNotMatch(content, /rex_followup/);
+});
+
+for (const requests of [undefined, []]) test(`empty requests add no line (${String(requests)})`, async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent');
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'REPORT BODY', requests });
+  await h.events.session_start({}, h.ctx);
+  assert.equal(h.boundary().entries[0].content.split('\n')[1], 'REPORT BODY');
+});
+
+test('six-item batch retains unreported IDs ahead of long report text', async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent');
+  for (const id of ['one', 'two']) await atomicJson(join(run.dir, `input-${id}.json`), { id, text: `preview-${id}`, createdAt: id });
+  for (let i = 0; i < 6; i++) await atomicJson(join(run.dir, `turn-${i}.json`), { status: 'completed', text: 'X'.repeat(16000), sequence: i + 1 });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /one \(unread\), two \(unread\)/);
+});
+
 test('task list and details stay in overlays, with no notification or transcript dump', async t => {
   const h = await fixture(t); await task(h.root, 'agent');
   await h.events.session_start({}, h.ctx); await h.boundary();
