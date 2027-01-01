@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { Rex, prepareRun, atomicJson, readJson, directPiCommand, runStates } from '../src/core.mjs';
+import * as lifecycle from '../src/lifecycle.mjs';
 import { observeLifecycles, recordLifecycle, rexExit } from '../src/lifecycle.mjs';
 import { choosePlacement, withLayoutLock } from '../src/layout.mjs';
 import adapter from '../src/index.mjs';
@@ -104,6 +105,60 @@ test('one event stream per session, no idle resources or recurring process probe
   for (let i = 0; i < 10; i++) h.monitor.update([f.run, second]);
   await h.monitor.drained(); assert.equal(h.probes.length, 2);
   h.monitor.update([]); assert.ok(h.streams[0].stopped);
+});
+
+test('lifecycle probe classifies Rex process responses and preserves transport errors', async t => {
+  const f = await fixture(t);
+  const signal = new AbortController().signal;
+  const transportError = new Error('transport unavailable');
+  const missing = new Error(`rex: Error: block target "${f.run.block}" not found`);
+  let response, calls = [];
+  const client = new Rex('rex', async (binary, args, requestedSignal) => {
+    calls.push({ binary, args, signal: requestedSignal });
+    if (response instanceof Error) throw response;
+    return JSON.stringify(response);
+  });
+  assert.equal(typeof lifecycle.probeLifecycle, 'function');
+  for (const [answer, expected] of [
+    [{ last_exit: null }, undefined],
+    [{ last_exit: { exit_code: 7, error: 'exit status 7' } }, { code: 7, error: 'exit status 7' }],
+    [missing, { closed: true }],
+    [transportError, transportError],
+  ]) {
+    response = answer; calls = [];
+    if (answer === transportError) {
+      await assert.rejects(lifecycle.probeLifecycle(client, f.run, signal), error => error === transportError);
+    } else {
+      const observation = await lifecycle.probeLifecycle(client, f.run, signal);
+      if (expected?.code !== undefined) {
+        assert.ok(observation?.exit);
+        assert.ok(Number.isFinite(Date.parse(observation.exit.at)));
+        assert.deepEqual(observation, { exit: { ...expected, source: 'rex', at: observation.exit.at } });
+      } else assert.deepEqual(observation, expected);
+    }
+    assert.deepEqual(calls, [{ binary: 'rex', args: ['block', 'call', '-s', f.run.rexSession,
+      '-b', f.run.block, 'process'], signal }]);
+  }
+  assert.equal(await f.get('exit'), undefined);
+  assert.deepEqual(await f.get('run'), f.run);
+});
+
+test('observer leaves layout lock available while a process probe is held', async t => {
+  const f = await fixture(t);
+  let release, started;
+  const processStarted = new Promise(resolve => { started = resolve; });
+  const heldProcess = new Promise(resolve => { release = resolve; });
+  const h = observer(t, f, async () => { started(); return heldProcess; });
+  h.monitor.update([f.run]); h.streams[0].onReady();
+  await processStarted;
+  let acquired = false;
+  const lock = withLayoutLock(f.root, async () => { acquired = true; });
+  await Promise.race([lock, pause(200)]);
+  const acquiredDuringProbe = acquired;
+  release({ last_exit: { exit_code: 7 } });
+  await lock; await h.monitor.drained();
+  assert.equal(acquiredDuringProbe, true);
+  assert.equal((await f.get('exit')).code, 7);
 });
 
 test('fast exit before subscription is recovered through last_exit', async t => {
