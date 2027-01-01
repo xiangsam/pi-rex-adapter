@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, readFile, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, readFile, mkdir, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { Rex, rexExecutable, piExecutable, nodeExecutable, launchCommand, directPiCommand, prepareRun, readJson, atomicJson, piArgs, contextSnapshot, buildForkedSession, cleanupForkSession, tailFile, runStatus } from '../src/core.mjs';
+import { Rex, rexExecutable, piExecutable, nodeExecutable, launchCommand, directPiCommand, prepareRun, readJson, atomicJson, piArgs, contextSnapshot, buildForkedSession, cleanupForkSession, tailFile, runStatus, withLayoutLock } from '../src/core.mjs';
 import adapter from '../src/index.mjs';
 
 async function temporary(t) {
@@ -635,6 +635,71 @@ test('unreported followups use inputs as the source when tracking is absent or I
   assert.deepEqual(await unreportedFollowups(dir), expected);
   await atomicJson(join(dir, 'followups.json'), { version: 1, confirmed: ['missing', 'orphan'], stuck: ['unknown'] });
   assert.deepEqual(await unreportedFollowups(dir), expected);
+});
+
+test('blank followup rejects while layout lock is held', async t => {
+  inRex(t);
+  const dir = await temporary(t), root = join(dir, 'rex-adapter', 'parent');
+  const h = harness(dir); t.after(() => h.events.session_shutdown());
+  await h.events.session_start({}, h.ctx);
+  let release, entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const held = withLayoutLock(root, () => new Promise(resolve => { release = resolve; entered(); }));
+  await ready;
+  try {
+    const result = await Promise.race([
+      h.tools.rex_followup.execute('x', { id: 'invalid', text: ' \n\t' }, undefined, undefined, h.ctx),
+      new Promise(resolve => setTimeout(() => resolve(undefined), 200)),
+    ]);
+    assert.equal(result?.isError, true);
+    assert.match(result.details.error, /non-whitespace/);
+  } finally { release(); await held; }
+});
+
+test('followup rejects ineligible targets without writing input', async t => {
+  inRex(t);
+  const dir = await temporary(t), root = join(dir, 'rex-adapter', 'parent');
+  const h = harness(dir, [], { rex: { process: async () => ({ last_exit: null }) } });
+  t.after(() => h.events.session_shutdown());
+  const shell = await prepareRun(root, { kind: 'shell', task: 'work' }, '');
+  const btw = await prepareRun(root, { kind: 'btw', task: 'work' }, '');
+  const unresolved = await prepareRun(root, { kind: 'agent', task: 'work' }, '');
+  const exited = await prepareRun(root, { kind: 'agent', task: 'work', block: 'block' }, '');
+  await atomicJson(join(exited.dir, 'exit.json'), { code: 0 });
+  const unsupported = await prepareRun(root, { kind: 'agent', task: 'work', block: 'block' }, '');
+  const foreign = await prepareRun(join(dir, 'rex-adapter', 'other'), { kind: 'agent', task: 'work', block: 'block' }, '');
+  await h.events.session_start({}, h.ctx);
+  const send = id => h.tools.rex_followup.execute('x', { id, text: 'hello' }, undefined, undefined, h.ctx);
+  for (const [run, expected] of [[shell, /shell job/], [btw, /btw\(\{task:/], [unresolved, /unresolved/],
+    [exited, /has exited/], [unsupported, /has not reported follow-up tracking support/]]) {
+    const result = await send(run.id);
+    assert.equal(result.isError, true, run.kind);
+    assert.match(result.details.error, expected);
+    assert.deepEqual((await readdir(run.dir)).filter(file => file.startsWith('input-')), []);
+  }
+  assert.match((await send('invalid')).details.error, /Unknown task/);
+  assert.match((await send(foreign.id)).details.error, /Unknown task/);
+  assert.deepEqual((await readdir(foreign.dir)).filter(file => file.startsWith('input-')), []);
+  for (const bytes of ['{"version":2}', '{}', '{']) {
+    await writeFile(join(unsupported.dir, 'followups.json'), bytes);
+    const result = await send(unsupported.id);
+    assert.equal(result.isError, true);
+    assert.match(result.details.error, bytes === '{' ? /JSON|position|property/i : /supports version 1/);
+    assert.deepEqual((await readdir(unsupported.dir)).filter(file => file.startsWith('input-')), []);
+  }
+});
+
+test('followup rejects a closed agent before checking its unresolved block', async t => {
+  inRex(t);
+  const dir = await temporary(t), root = join(dir, 'rex-adapter', 'parent');
+  const run = await prepareRun(root, { kind: 'agent', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'run.json'), { ...run, closed: true });
+  const h = harness(dir); t.after(() => h.events.session_shutdown());
+  await h.events.session_start({}, h.ctx);
+  const result = await h.tools.rex_followup.execute('x', { id: run.id, text: 'hello' }, undefined, undefined, h.ctx);
+  assert.equal(result.isError, true);
+  assert.equal(result.details.error, `Agent block ${run.id} is closed and cannot receive follow-ups. If more work is needed, start a new agent with subagent.`);
+  assert.deepEqual((await readdir(run.dir)).filter(file => file.startsWith('input-')), []);
 });
 
 test('finish refuses unconfirmed input with its state', async t => {

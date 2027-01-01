@@ -792,6 +792,307 @@ test('followup tool follows control exposure and discovery', async t => {
   assert.equal(h.tools.rex_followup.exposure, 'deferred');
 });
 
+for (const action of ['close', 'finish']) for (const first of ['send', 'control']) test(`followup and ${action} serialize with ${first} first`, async t => {
+  inRex(t); let release, entered = false, processCalls = 0, closeCalls = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = await fixture(t, {
+    process: async () => { processCalls++; if (first === 'send') { entered = true; await gate; } return { last_exit: null }; },
+    control: async () => { closeCalls++; if (first === 'control') { entered = true; await gate; } },
+  });
+  const run = await prepareRun(h.root, { kind: 'agent', task: 'work', block: 'block', rexSession: 'rex' }, '');
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'completed', process: 'idle' });
+  await atomicJson(join(run.dir, 'result.json'), { status: 'completed' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking());
+  await h.events.session_start({}, h.ctx);
+  const send = () => h.call('rex_followup', { id: run.id, text: 'hello' });
+  const control = () => action === 'finish' ? h.call('rex_finish', { id: run.id }) : h.call('rex_control', { id: run.id, action });
+  try {
+    const earlier = first === 'send' ? send() : control();
+    await until(() => entered);
+    const later = first === 'send' ? control() : send();
+    await delay(30);
+    assert.equal(first === 'send' ? closeCalls : processCalls, 0);
+    release();
+    const [a, b] = await Promise.all([earlier, later]);
+    if (first === 'send') {
+      assert.equal(a.isError, undefined);
+      if (action === 'finish') { assert.equal(b.isError, true); assert.match(b.details.error, /Unreported follow-ups/); }
+      else assert.equal(b.details.discarded[0].request, a.details.request);
+    } else {
+      assert.equal(a.isError, undefined);
+      assert.equal(b.isError, true); assert.match(b.details.error, /is closed/);
+      assert.equal(processCalls, 0);
+    }
+  } finally { release(); }
+});
+
+test('followups accept live failed, interrupted and starting agents only after tracking exists', async t => {
+  inRex(t); const h = await fixture(t, { process: async () => ({ last_exit: null }) });
+  const runs = [];
+  for (const state of ['failed', 'interrupted', 'running']) {
+    const run = await prepareRun(h.root, { kind: 'agent', task: state, block: state, rexSession: 'rex' }, '');
+    await atomicJson(join(run.dir, 'activity.json'), { task: state, process: 'running' });
+    runs.push(run);
+  }
+  await h.events.session_start({}, h.ctx);
+  const initial = await h.call('rex_followup', { id: runs[2].id, text: 'hello' });
+  assert.equal(initial.isError, true);
+  assert.deepEqual((await readdir(runs[2].dir)).filter(file => file.startsWith('input-')), []);
+  const requests = [];
+  for (const run of runs) {
+    await atomicJson(join(run.dir, 'followups.json'), tracking());
+    const result = await h.call('rex_followup', { id: run.id, text: 'hello' });
+    assert.equal(result.isError, undefined);
+    assert.equal((await readJson(join(run.dir, `input-${result.details.request}.json`))).text, 'hello');
+    requests.push(result.details.request);
+  }
+  assert.equal(new Set(requests).size, 3);
+});
+
+for (const outcome of ['exit', 'missing', 'transport']) test(`followup process probe handles ${outcome} without queueing`, async t => {
+  inRex(t);
+  const h = await fixture(t, { process: async run => {
+    if (outcome === 'exit') return { last_exit: { exit_code: 7 } };
+    if (outcome === 'missing') throw Object.assign(new Error('missing'), { code: 'REX_BLOCK_NOT_FOUND', block: run.block, rexSession: run.rexSession });
+    throw new Error('transport unavailable');
+  } });
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work', runtime: 'direct-pi', block: 'block', rexSession: 'rex' }, '');
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'running', process: 'running' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking());
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'prior', createdAt: '1' });
+  await h.events.session_start({}, h.ctx);
+  const before = await readFile(join(run.dir, 'run.json'), 'utf8');
+  const result = await h.call('rex_followup', { id: run.id, text: 'new' });
+  assert.equal(result.isError, true);
+  assert.match(result.details.error, outcome === 'exit' ? /has exited/ : outcome === 'missing' ? /is closed/ : /transport unavailable/);
+  assert.deepEqual((await readdir(run.dir)).filter(file => file.startsWith('input-')), ['input-one.json']);
+  await delay(30);
+  const batch = h.boundary();
+  if (outcome === 'transport') {
+    assert.equal(await readFile(join(run.dir, 'run.json'), 'utf8'), before);
+    assert.equal(await readJson(join(run.dir, 'exit.json')), undefined);
+    assert.equal(batch, undefined);
+    await delay(250);
+    assert.equal(h.boundary(), undefined);
+  } else {
+    assert.equal((await readJson(join(run.dir, 'run.json'))).closed === true, outcome === 'missing');
+    if (outcome === 'exit') assert.equal((await readJson(join(run.dir, 'exit.json'))).code, 7);
+    assert.ok(batch?.entries[0].details.receipts.includes(`${run.id}/followup-terminal`));
+    assert.match(batch.entries[0].content, new RegExp(`${outcome === 'exit' ? 'exited' : 'closed'} before answering these follow-ups: one \\(unread\\)`));
+  }
+});
+
+test('task-manager close delivers terminal notice once across parent reload', async t => {
+  inRex(t); let closes = 0;
+  const h = await fixture(t, { control: async () => { closes++; } });
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work', block: 'block' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await h.events.session_start({}, h.ctx);
+  overlays(h, [['down', 'confirm'], ['down', 'down', 'confirm'], ['cancel']]);
+  await h.commands['rex-tasks'].handler('', h.ctx);
+  let batch;
+  await until(() => Boolean(batch = h.boundary()));
+  assert.ok(batch.entries[0].details.receipts.includes(`${run.id}/followup-terminal`));
+  assert.match(batch.entries[0].content, /closed before answering these follow-ups: one \(unread\)/);
+  assert.equal(closes, 1);
+  h.entries.push(...batch.entries);
+  await h.events.session_start({}, h.ctx);
+  assert.equal(h.boundary(), undefined);
+});
+
+for (const bytes of ['{', '{"version":2,"confirmed":[],"stuck":[]}']) test(`bad tracking blocks finish and close: ${bytes}`, async t => {
+  inRex(t); let closes = 0;
+  const h = await fixture(t, { control: async () => { closes++; } });
+  const run = await prepareRun(h.root, { kind: 'agent', task: 'work', block: 'block' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'completed', process: 'idle' });
+  await atomicJson(join(run.dir, 'result.json'), { status: 'completed' });
+  await writeFile(join(run.dir, 'followups.json'), bytes);
+  await h.events.session_start({}, h.ctx);
+  const finished = await h.call('rex_finish', { id: run.id });
+  assert.equal(finished.isError, true); assert.match(finished.details.error, bytes === '{' ? /JSON|position|property/i : /supports version 1/); assert.equal(closes, 0);
+  assert.equal((await readJson(join(run.dir, 'run.json'))).closed, undefined);
+  const closed = await h.call('rex_control', { id: run.id, action: 'close' });
+  assert.equal(closed.isError, true); assert.match(closed.details.error, bytes === '{' ? /JSON|position|property/i : /supports version 1/); assert.equal(closes, 1);
+  assert.equal((await readJson(join(run.dir, 'run.json'))).closed, undefined);
+});
+
+for (const bytes of ['{', '{"version":2,"confirmed":[],"stuck":[]}']) test(`bad tracking stops scan until repair: ${bytes}`, async t => {
+  inRex(t); const h = await fixture(t);
+  for (const name of ['first', 'second']) {
+    const run = await prepareRun(h.root, { kind: 'agent', name, task: 'work' }, '');
+    await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: name, sequence: 1 });
+  }
+  const runs = await listRuns(h.root);
+  await atomicJson(join(runs[0].dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await writeFile(join(runs[0].dir, 'followups.json'), bytes);
+  await h.events.session_start({}, h.ctx);
+  assert.equal(h.boundary(), undefined);
+  await atomicJson(join(runs[0].dir, 'followups.json'), tracking());
+  const receipts = new Set();
+  await until(() => {
+    const batch = h.boundary();
+    if (batch) { h.entries.push(...batch.entries); for (const receipt of batch.entries[0].details.receipts) receipts.add(receipt); }
+    return runs.every(run => receipts.has(`${run.id}/turn-one.json`));
+  });
+  assert.equal(receipts.size, 2);
+});
+
+test('waiting stuck notice retains its original content for the same oldest request', async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'agent', task: 'work' }, '');
+  for (const [id, createdAt] of [['one', '1'], ['two', '2']]) {
+    await atomicJson(join(run.dir, `input-${id}.json`), { id, text: id, createdAt });
+  }
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one']));
+  await h.events.session_start({}, h.ctx);
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one', 'two']));
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'running', process: 'running' });
+  await delay(250);
+  const batch = h.boundary();
+  assert.deepEqual(batch.entries[0].details.receipts, [`${run.id}/followup-stuck/one`]);
+  assert.match(batch.entries[0].content, /one \(unconfirmed\)/);
+  assert.doesNotMatch(batch.entries[0].content, /two \(unconfirmed\)/);
+});
+
+test('stuck retry before delivery keeps one receipt for the oldest request', async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'agent', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one']));
+  await h.events.session_start({}, h.ctx);
+  await atomicJson(join(run.dir, 'followups.json'), tracking());
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'running', process: 'running' });
+  await delay(250);
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one']));
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'running', process: 'idle' });
+  await delay(250);
+  const batch = h.boundary();
+  assert.ok(batch);
+  assert.deepEqual(batch.entries[0].details.receipts, [`${run.id}/followup-stuck/one`]);
+  assert.equal(h.boundary(), undefined);
+});
+
+for (const clearance of ['reload', 'confirmation']) test(`waiting stuck notice is withdrawn after ${clearance}`, async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'agent', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one']));
+  await h.events.session_start({}, h.ctx);
+  await atomicJson(join(run.dir, 'followups.json'), tracking(clearance === 'confirmation' ? ['one'] : []));
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'running', process: 'running' });
+  await delay(250);
+  assert.equal(h.boundary(), undefined);
+  const state = await h.call('rex_tasks', { id: run.id });
+  assert.equal(state.details[0].followups[0].state, clearance === 'confirmation' ? 'read' : 'unread');
+});
+
+test('idle parent wakes once per oldest stuck request across reload and later episode', async t => {
+  inRex(t); const h = await fixture(t); h.ctx.isIdle = () => true;
+  const run = await prepareRun(h.root, { kind: 'agent', task: 'work' }, '');
+  for (const [id, createdAt] of [['one', '1'], ['two', '2']]) {
+    await atomicJson(join(run.dir, `input-${id}.json`), { id, text: id, createdAt });
+  }
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one']));
+  await h.events.session_start({}, h.ctx);
+  await until(() => h.messages.length === 1);
+  assert.deepEqual(h.messages[0].details.receipts, [`${run.id}/followup-stuck/one`]);
+  await atomicJson(join(run.dir, 'followups.json'), tracking());
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'running', process: 'running' });
+  await delay(250);
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one', 'two']));
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'running', process: 'idle' });
+  await delay(500);
+  assert.equal(h.messages.length, 1);
+  await atomicJson(join(run.dir, 'followups.json'), tracking(['one'], ['two']));
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'running', process: 'running' });
+  await until(() => h.messages.length === 2);
+  assert.deepEqual(h.messages[1].details.receipts, [`${run.id}/followup-stuck/two`]);
+});
+
+test('clean agent exit reports unread followup without an ordinary exit receipt', async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'result.json'), { status: 'completed' });
+  await atomicJson(join(run.dir, 'exit.json'), { code: 0, at: '2020-01-01T00:00:00.000Z' });
+  await h.events.session_start({}, h.ctx);
+  const batch = h.boundary();
+  assert.ok(batch);
+  assert.deepEqual(batch.entries[0].details.receipts, [`${run.id}/followup-terminal`]);
+  assert.match(batch.entries[0].content, /exited before answering these follow-ups: one \(unread\)/);
+});
+
+test('confirmed removal delivers a terminal followup notice', async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await h.events.session_start({}, h.ctx);
+  overlays(h, [['down', 'confirm'], ['down', 'confirm'], ['down', 'confirm'], ['cancel']]);
+  await h.commands['rex-tasks'].handler('', h.ctx);
+  let batch; await until(() => Boolean(batch = h.boundary()));
+  assert.ok(batch.entries[0].details.receipts.includes(`${run.id}/followup-terminal`));
+  assert.match(batch.entries[0].content, /closed before answering these follow-ups: one \(unread\)/);
+});
+
+test('model close returns discards without a duplicate terminal notice', async t => {
+  inRex(t); const h = await fixture(t, { control: async () => {} });
+  const run = await prepareRun(h.root, { kind: 'agent', task: 'work', block: 'block' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'completed', process: 'idle' });
+  await atomicJson(join(run.dir, 'result.json'), { status: 'completed' });
+  await h.events.session_start({}, h.ctx);
+  const result = await h.call('rex_control', { id: run.id, action: 'close' });
+  assert.deepEqual(result.details.discarded.map(item => item.request), ['one']);
+  await delay(250);
+  assert.equal(h.boundary(), undefined);
+});
+
+test('side-conversation exit does not create a followup terminal notice or status field', async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'btw', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'exit.json'), { code: 0 });
+  await h.events.session_start({}, h.ctx);
+  assert.equal(h.boundary(), undefined);
+  const status = await h.call('rex_tasks', { id: run.id });
+  assert.equal('followups' in status.details[0], false);
+});
+
+test('terminal followup notice follows turn and exit in one batch', async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'input-two.json'), { id: 'two', text: 'next', createdAt: '2' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking(['two']));
+  await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'done', sequence: 1 });
+  await atomicJson(join(run.dir, 'exit.json'), { code: 7, at: '2020-01-01T00:00:00.000Z' });
+  await h.events.session_start({}, h.ctx);
+  const batch = h.boundary();
+  assert.ok(batch);
+  assert.deepEqual(batch.entries[0].details.receipts, [`${run.id}/turn-one.json`, `${run.id}/exit.json`, `${run.id}/followup-terminal`]);
+  assert.match(batch.entries[0].content, /exited before answering these follow-ups: one \(unread\), two \(read\)/);
+  assert.ok(batch.entries[0].content.indexOf('two (read)') < batch.entries[0].content.indexOf('one (unread): pending'));
+});
+
+test('stuck followup notice lists unconfirmed requests before previews and omits blocked followers', async t => {
+  inRex(t); const h = await fixture(t);
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work' }, '');
+  for (const [id, createdAt] of [['one', '1'], ['two', '2'], ['later', '3']]) {
+    await atomicJson(join(run.dir, `input-${id}.json`), { id, text: id === 'one' ? 'x'.repeat(200) : id, createdAt });
+  }
+  await atomicJson(join(run.dir, 'followups.json'), tracking([], ['one', 'two']));
+  await h.events.session_start({}, h.ctx);
+  const batch = h.boundary();
+  assert.ok(batch);
+  const message = batch.entries[0];
+  assert.deepEqual(message.details.receipts, [`${run.id}/followup-stuck/one`]);
+  assert.match(message.content, /one \(unconfirmed\), two \(unconfirmed\)/);
+  assert.match(message.content, /one \(unconfirmed\): x{159}…/);
+  assert.ok(message.content.indexOf('two (unconfirmed)') < message.content.indexOf('one (unconfirmed):'));
+  assert.doesNotMatch(message.content, /later \(unread\)/);
+});
+
 test('followup schema requires exactly id and text strings', async t => {
   inRex(t);
   const h = await fixture(t);
