@@ -1396,6 +1396,33 @@ test('finish reports read and unread requests before task-state errors', async t
   assert.equal(closes, 0);
 });
 
+test('finish rejects a failed followup settled during its inbox read', { timeout: 10000 }, async t => {
+  inRex(t); let closes = 0;
+  const h = await fixture(t, { control: async () => { closes++; } });
+  const run = await prepareRun(h.root, { kind: 'agent', task: 'done', block: 'block' }, '');
+  await atomicJson(join(run.dir, 'activity.json'), { task: 'completed', process: 'idle' });
+  await atomicJson(join(run.dir, 'result.json'), { status: 'completed' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking());
+  await h.events.session_start({}, h.ctx);
+  const path = join(run.dir, 'input-one.json'), input = { id: 'one', text: 'message', createdAt: '1' };
+  let fd;
+  try {
+    await replaceWithFifo(path);
+    const finish = h.call('rex_finish', { id: run.id });
+    fd = await fifoWriter(path);
+    await atomicJson(join(run.dir, 'result.json'), { status: 'failed', text: 'failed' });
+    await atomicJson(join(run.dir, 'activity.json'), { task: 'failed', process: 'idle' });
+    await atomicJson(join(run.dir, 'turn-failed.json'), { status: 'failed', sequence: 2, requests: ['one'] });
+    await rm(path); await atomicJson(path, input);
+    writeSync(fd, JSON.stringify(input)); closeSync(fd); fd = undefined;
+    const result = await finish;
+    assert.equal(result.isError, true);
+    assert.match(result.details.error, /Cannot finish: task=failed, process=idle/);
+    assert.equal(closes, 0);
+    assert.equal((await readJson(join(run.dir, 'run.json'))).closed, undefined);
+  } finally { if (fd !== undefined) { writeSync(fd, JSON.stringify(input)); closeSync(fd); } unblockFifo(path); }
+});
+
 test('finish allows an already reported request', async t => {
   inRex(t); let closes = 0;
   const h = await fixture(t, { control: async () => { closes++; } });
@@ -1642,6 +1669,84 @@ test('partial scan holds higher sequence until lower sequence has been read', { 
   } finally { if (fd !== undefined) { writeSync(fd, '{}'); closeSync(fd); } unblockFifo(held); }
 });
 
+test('close during later receipt read preserves waiting report order', { timeout: 10000 }, async t => {
+  inRex(t); const h = await fixture(t, { control: async () => {} });
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work', block: 'block' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'pending', createdAt: '1' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking());
+  await atomicJson(join(run.dir, 'turn-early.json'), { sequence: 100, status: 'completed', text: 'earlier' });
+  await h.events.session_start({}, h.ctx);
+  const held = join(run.dir, 'turn-late.json'), trackPath = join(run.dir, 'followups.json');
+  const late = { sequence: 200, status: 'completed', text: 'later' };
+  let fd, trackingFd;
+  try {
+    await replaceWithFifo(held);
+    h.events.turn_end({ entries: [], context: { canContinue: false }, outcome: 'completed' }, h.ctx);
+    fd = await fifoWriter(held);
+    await replaceWithFifo(held);
+    writeSync(fd, JSON.stringify(late)); closeSync(fd); fd = undefined;
+    fd = await fifoWriter(held);
+    await rm(held); await atomicJson(held, late);
+    const closed = await h.call('rex_control', { id: run.id, action: 'close' });
+    assert.equal(closed.isError, undefined);
+    await replaceWithFifo(trackPath);
+    writeSync(fd, JSON.stringify(late)); closeSync(fd); fd = undefined;
+    trackingFd = await fifoWriter(trackPath);
+    const batches = [];
+    const before = h.boundary();
+    if (before) batches.push(before.entries[0]);
+    await rm(trackPath); await atomicJson(trackPath, tracking());
+    writeSync(trackingFd, JSON.stringify(tracking())); closeSync(trackingFd); trackingFd = undefined;
+    await until(() => {
+      const batch = h.boundary();
+      if (batch) batches.push(batch.entries[0]);
+      return batches.flatMap(item => item.details.results).filter(item => item.order === 100 || item.order === 200).length >= 2;
+    });
+    assert.deepEqual(batches.flatMap(item => item.details.results).filter(item => item.order === 100 || item.order === 200).map(item => item.order), [100, 200]);
+    assert.equal(new Set(batches.flatMap(item => item.details.receipts)).size, batches.flatMap(item => item.details.receipts).length);
+  } finally {
+    if (fd !== undefined) { writeSync(fd, JSON.stringify(late)); closeSync(fd); }
+    if (trackingFd !== undefined) { writeSync(trackingFd, JSON.stringify(tracking())); closeSync(trackingFd); }
+    unblockFifo(held); unblockFifo(trackPath);
+  }
+});
+
+test('host closure during receipt read notices all accepted followups once', { timeout: 10000 }, async t => {
+  inRex(t); let lifecycle;
+  const h = await fixture(t, { process: async () => ({ last_exit: null }),
+    events: (_session, handlers) => { lifecycle = handlers; return () => {}; } });
+  const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work', runtime: 'direct-pi', block: 'block', rexSession: 'rex' }, '');
+  await atomicJson(join(run.dir, 'input-one.json'), { id: 'one', text: 'first', createdAt: '1' });
+  await atomicJson(join(run.dir, 'followups.json'), tracking());
+  await h.events.session_start({}, h.ctx);
+  await until(() => Boolean(lifecycle));
+  const held = join(run.dir, 'turn-held.json'), report = { sequence: 1, status: 'completed', text: 'turn' };
+  let fd;
+  try {
+    await replaceWithFifo(held);
+    h.events.turn_end({ entries: [], context: { canContinue: false }, outcome: 'completed' }, h.ctx);
+    fd = await fifoWriter(held);
+    await replaceWithFifo(held);
+    writeSync(fd, JSON.stringify(report)); closeSync(fd); fd = undefined;
+    fd = await fifoWriter(held);
+    const sent = await h.call('rex_followup', { id: run.id, text: 'second' });
+    assert.equal(sent.isError, undefined);
+    lifecycle.onEvent({ type: 'block_closed', payload: { block_id: 'block' } });
+    await until(async () => (await readJson(join(run.dir, 'run.json')))?.closed === true);
+    await rm(held); await atomicJson(held, report);
+    writeSync(fd, JSON.stringify(report)); closeSync(fd); fd = undefined;
+    let batch;
+    await until(() => Boolean(batch = h.boundary()));
+    const message = batch.entries[0];
+    assert.ok(message.details.receipts.includes(`${run.id}/followup-terminal`));
+    assert.match(message.content, new RegExp(`one \\(unread\\), ${sent.details.request} \\(unread\\)`));
+    h.entries.push(message);
+    for (let i = 0; i < 3; i++) { assert.equal(h.boundary(), undefined); await delay(120); }
+    await h.events.session_start({}, h.ctx);
+    assert.equal(h.boundary(), undefined);
+  } finally { if (fd !== undefined) { writeSync(fd, JSON.stringify(report)); closeSync(fd); } unblockFifo(held); }
+});
+
 test('close during receipt read suppresses stale stuck notice', { timeout: 10000 }, async t => {
   inRex(t); const h = await fixture(t, { control: async () => {} });
   const run = await prepareRun(h.root, { kind: 'agent', name: 'worker', task: 'work', block: 'block' }, '');
@@ -1664,7 +1769,11 @@ test('close during receipt read suppresses stale stuck notice', { timeout: 10000
     await replaceWithFifo(trackPath);
     writeSync(fd, JSON.stringify({ sequence: 1, status: 'completed', text: 'turn' })); closeSync(fd); fd = undefined;
     trackingFd = await fifoWriter(trackPath);
-    const batch = h.boundary();
+    assert.equal(h.boundary(), undefined);
+    await rm(trackPath); await atomicJson(trackPath, tracking([], ['one']));
+    writeSync(trackingFd, JSON.stringify(tracking([], ['one']))); closeSync(trackingFd); trackingFd = undefined;
+    let batch;
+    await until(() => Boolean(batch = h.boundary()));
     assert.ok(batch.entries[0].details.receipts.includes(`${run.id}/turn-held.json`));
     assert.equal(batch.entries[0].details.receipts.includes(`${run.id}/followup-stuck/one`), false);
   } finally {
@@ -1672,6 +1781,53 @@ test('close during receipt read suppresses stale stuck notice', { timeout: 10000
     if (trackingFd !== undefined) { writeSync(trackingFd, JSON.stringify(tracking([], ['one']))); closeSync(trackingFd); }
     unblockFifo(held); unblockFifo(trackPath);
   }
+});
+
+test('restarted child receives input while previous session read is blocked', { timeout: 10000 }, async t => {
+  const h = await childFixture(t), path = join(h.dir, 'input-one.json');
+  const input = { id: 'one', text: 'hello', createdAt: '1' };
+  let fd;
+  try {
+    await h.events.session_start({}, h.ctx);
+    await replaceWithFifo(path);
+    fd = await fifoWriter(path);
+    await h.events.session_shutdown();
+    await rm(path); await atomicJson(path, input);
+    await h.events.session_start({}, h.ctx);
+    await until(() => h.sent.length === 1);
+    assert.equal(h.sent[0].text, 'hello');
+    writeSync(fd, JSON.stringify(input)); closeSync(fd); fd = undefined;
+    await delay(1200);
+    assert.equal(h.sent.length, 1);
+  } finally { if (fd !== undefined) { writeSync(fd, JSON.stringify(input)); closeSync(fd); } unblockFifo(path); }
+});
+
+test('obsolete child inbox read cannot erase replacement child stuck state', { timeout: 20000 }, async t => {
+  const h = await childFixture(t), path = join(h.dir, 'input-one.json');
+  const input = { id: 'one', text: 'hello', createdAt: '1' };
+  const events = {}, entries = [], sent = [];
+  let fd;
+  try {
+    await h.events.session_start({}, h.ctx);
+    await replaceWithFifo(path);
+    fd = await fifoWriter(path);
+    await h.events.session_shutdown();
+    await rm(path); await atomicJson(path, input);
+    registerChild({ on: (name, handler) => { events[name] = handler; }, registerCommand() {},
+      appendEntry: (customType, data) => entries.push({ type: 'custom', customType, data }),
+      sendUserMessage: text => sent.push(text),
+    }, h.dir);
+    const ctx = { ...h.ctx, sessionManager: { getEntries: () => entries, getBranch: () => [{ type: 'message' }] } };
+    t.after(async () => { await events.session_shutdown(); });
+    await events.session_start({}, ctx);
+    await until(() => sent.length === 1);
+    await delay(10500);
+    assert.deepEqual(await readJson(join(h.dir, 'followups.json')), tracking([], ['one']));
+    writeSync(fd, JSON.stringify(input)); closeSync(fd); fd = undefined;
+    await delay(300);
+    assert.deepEqual(await readJson(join(h.dir, 'followups.json')), tracking([], ['one']));
+    assert.deepEqual(sent, ['hello']);
+  } finally { if (fd !== undefined) { writeSync(fd, JSON.stringify(input)); closeSync(fd); } unblockFifo(path); }
 });
 
 test('shutdown confirms a stored user message before the deferred message handler', async t => {

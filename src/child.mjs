@@ -90,13 +90,17 @@ export function registerChild(pi, dir) {
     try {
       if (attempt) confirmInputs(ctx);
       await writeTracking();
-      if (!ready || attempt || !ctx.isIdle()) return;
+      if (epoch !== generation || !ready || attempt || !ctx.isIdle()) return;
       const files = (await readdir(dir)).filter(f => /^input-.*\.json$/.test(f) && !accepted.has(f.slice(6, -5)));
+      if (epoch !== generation) return;
       if (files.length) {
-        for (const id of await reportedRequests(dir)) if (!accepted.has(id)) { accepted.add(id); dirty = true; }
+        const reported = await reportedRequests(dir);
+        if (epoch !== generation) return;
+        for (const id of reported) if (!accepted.has(id)) { accepted.add(id); dirty = true; }
       }
-      const requests = (await Promise.all(files.map(file => readJson(join(dir, file)))))
-        .filter(r => r && !accepted.has(r.id))
+      const inputs = await Promise.all(files.map(file => readJson(join(dir, file))));
+      if (epoch !== generation) return;
+      const requests = inputs.filter(r => r && !accepted.has(r.id))
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
       if (!requests.length) { if (dirty) await writeTracking(); return; }
       await writeTracking(true);
@@ -119,7 +123,7 @@ export function registerChild(pi, dir) {
       pi.sendUserMessage(attempt.text, { expandPromptTemplates: false });
     } catch (error) {
       if (epoch === generation && ctx.hasUI) ctx.ui.notify(`Rex input: ${error.message}`, 'error');
-    } finally { reading = false; }
+    } finally { if (epoch === generation) reading = false; }
   }
   function stamp() {
     lastSequence = Math.max(Date.now(), lastSequence + 1);
@@ -132,7 +136,7 @@ export function registerChild(pi, dir) {
       context.ui.setWidget?.('rex-assignment', undefined);
     }
     assignment = undefined; childStatus = undefined;
-    context = undefined; watcher?.close(); clearInterval(timer); clearTimeout(noticeTimer); attempt = undefined;
+    context = undefined; watcher?.close(); clearInterval(timer); clearTimeout(noticeTimer); attempt = undefined; reading = false;
   }
   pi.on('session_start', async (_event, ctx) => {
     stop(); stuck.clear(); dirty = true; context = ctx; confirmInputs(ctx);
@@ -146,8 +150,11 @@ export function registerChild(pi, dir) {
     if (epoch !== generation) return;
     lastSequence = result?.sequence || 0;
     try {
-      for (const id of await reportedRequests(dir)) if (!accepted.has(id)) { accepted.add(id); dirty = true; }
+      const reported = await reportedRequests(dir);
+      if (epoch !== generation) return;
+      for (const id of reported) if (!accepted.has(id)) { accepted.add(id); dirty = true; }
     } catch {}
+    if (epoch !== generation) return;
     try { await writeTracking(); } catch {}
     if (epoch !== generation) return;
     ready = Boolean(result) || ownBranch(ctx, run).some(entry => entry.type === 'message');
