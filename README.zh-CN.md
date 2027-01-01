@@ -110,7 +110,17 @@ Runner 设置终端标题，并通过 [Rex 原生程序状态协议](https://www
 
 BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可用 /btw-return 回传”，不会自动生成主会话回传消息；只有显式执行 `/btw-return` 才显示“结论已排队 · 可继续侧聊”。上述提示同时支持英文与中文，遵循 `language` 配置，不向对话正文追加状态消息。Rex 的 working/blocked/done/error 仍由 Pi 1.4 原生报告，插件不重复接管、不增加状态轮询。
 
-`/rex-agent` 在 Agents 分组 tab 的独立 terminal block 中启动完整交互式 Pi（不使用 `--print`）。每轮任务 settled 后自动回传该轮回答，Pi 会话保持打开；可聚焦该 block 继续输入下一轮，后续回答也分别回传。主 agent 检查完交付、无需该 agent 继续下一轮时，应及时调用 `rex_finish` 关闭该 block；关闭后文件、结果与 Pi 会话记录仍保留，主 agent 可以继续集成或测试，无需等整个主任务结束才关窗。这是工具说明和结果通知中的收尾约定，不是强制自动关闭，也不会反复发送提醒。工具会检查任务已完成且进程 idle/已退出，不会关闭正在运行的任务或 BTW。这由主 agent 调用执行，不是子进程自行关闭。子进程默认不注册本 adapter 的委派工具。子任务共享工作目录；并行写入请通过工具的 `cwd` 指定事先准备的独立 checkout。此版本不自动管理 worktree、角色包、模型 fallback 或持久 specialist。
+`/rex-agent` 在 Agents 分组 tab 的独立 terminal block 中启动完整交互式 Pi（不使用 `--print`）。每轮任务 settled 后自动回传该轮回答，Pi 会话保持打开；可聚焦该 block 继续输入下一轮，后续回答也分别回传。
+
+主 agent 可以使用 `rex_followup({id, text})`，通过任务 ID 向同一个 pane 追加一条消息。目标必须属于当前父 session，block 未关闭且 Pi 仍运行，并已启用 follow-up 跟踪；agent 空闲、忙碌、首轮启动中、失败或中断后都可以接收。shell、已关闭或已退出的 agent、启动结果尚未确定的任务会被拒绝；侧聊请改用 `btw`。刚启动而尚未就绪时可稍后重试，旧 pane 没有该能力时在子会话执行 `/reload`，或关闭后重新启动。
+
+忙碌的 agent 会先完成当前 turn，再按队列顺序一起读取等待中的消息，消息之间插入一个空行；这一轮 settled 后仍按原有顺序自动回传一份报告。每次成功调用都会返回新的 `request` ID，即使文本相同。纯空白文本会被拒绝，其余文本的空白、缩进和换行原样保留，开头的 `/` 也只作为消息文本，不执行命令。
+
+`rex_tasks` 会在 agent 行的 `followups` 中列出尚未进入 turn 报告的请求，每项包含 `request`、`state`、`queuedAt` 和 `preview`。`unread` 表示已排队但尚未确认接收，`unconfirmed` 表示发送后 10 秒检查仍未确认，`read` 表示 Pi 已确认接收、但还没有 turn 报告包含该请求 ID。排队成功本身不代表已读或已回答。turn 报告的 `requests` 数组包含本轮消费的全部请求 ID，自动回传时也会随本轮状态列出这些 ID；只有 `completed` 才算得到回答，`failed` 和 `interrupted` 也有报告，但不算回答。报告中还会单独列出其他未报告请求，避免把这份报告误认为它们的答复。
+
+主 agent 检查完交付、无需该 agent 继续下一轮时，应及时调用 `rex_finish` 关闭该 block；关闭后文件、结果与 Pi 会话记录仍保留，主 agent 可以继续集成或测试，无需等整个主任务结束才关窗。这是工具说明和结果通知中的收尾约定，不是强制自动关闭，也不会反复发送提醒。工具会检查任务已完成且进程 idle/已退出，不会关闭正在运行的任务或 BTW。对于 agent，只要仍有 `unread`、`unconfirmed` 或 `read` 状态的未报告 follow-up，`rex_finish` 就会拒绝关闭并列出各请求 ID 和状态，即使 agent 仍在运行或最新 turn 已失败。仍需关闭时可显式调用 `rex_control({id, action: "close"})`。该调用实际关闭 agent 后，结果中的 `discarded` 会在宿主 close 返回后快照所有未报告请求，字段与 `rex_tasks` 的 `followups` 相同；没有剩余请求时为空数组，已关闭任务和非 agent 的关闭不返回此字段。这由主 agent 调用执行，不是子进程自行关闭。子进程默认不注册本 adapter 的委派工具。子任务共享工作目录；并行写入请通过工具的 `cwd` 指定事先准备的独立 checkout。此版本不自动管理 worktree、角色包、模型 fallback 或持久 specialist。
+
+未确认的发送会阻塞后续排队消息。10 秒检查后，主 agent 针对同一次卡住事件只收到一次 `followup-stuck` 通知；子会话 `/reload` 后重试同一个最早请求，不会再次唤醒主 agent。采取行动前先查 `rex_tasks({id})`，因为确认接收或子会话 reload 可能已使通知过期。若请求仍未确认，修复子会话的输入错误并在其中执行 `/reload`，或关闭并重新启动 agent。agent 关闭或退出时仍有未报告 follow-up，主 agent 会收到 `followup-terminal` 终止通知，列出请求 ID 和状态；从任务浮层关闭或确认资源已移除也使用同一通知。模型显式调用工具完成关闭并返回这些 `discarded` 时，不再为相同请求重复发送通知。终止通知在父会话 reload 后也会去重。
 
 ## 主页面任务概览
 
@@ -136,20 +146,21 @@ BTW 回传是可选操作：普通回答结束后提示“答案已就绪 · 可
 
 | 工具 | 参数与行为 |
 | --- | --- |
-| `subagent` | `task`，可选 `name,cwd,model,fork`；启动后台 Pi，自动回传 |
+| `subagent` | `task`，可选 `name,cwd,model,fork`；启动后台 Pi，自动回传；需要下一轮时对同一个存活 pane 使用 `rex_followup` |
 | `btw` | deferred 工具；可选 `task,name,cwd,model,thinking,fork,fresh`；`task` 可省略以聚焦，`fresh:true` 重新分叉替换旧侧聊，手动回传 |
 | `bg_run` | `command`，可选 `name,cwd`；启动后台 shell，自动回传 |
 | `bg_logs` | `id`；读取 shell 日志最后 16 KB；无日志时返回 `logAvailable:false` 与说明，agent/BTW 结果通过 `rex_tasks` 查看 |
 | `bg_kill` | `id`；关闭所属 shell block |
-| `rex_finish` | `id`；主 agent 处理完成结果后收尾，要求任务 completed 且进程 idle/已退出，保留记录 |
-| `rex_tasks` | 可选 `id` 精确查询所属任务，省略则列出全部，始终返回数组；包含任务、进程、block 状态和实际 window，检查失败显示 unverified 与原因 |
-| `rex_control` | `id,action`；`focus`、`interrupt`、`close` |
+| `rex_finish` | `id`；主 agent 处理完成结果后收尾，要求任务 completed 且进程 idle/已退出，agent 还不能有未报告 follow-up，保留记录 |
+| `rex_followup` | `id,text`；deferred 工具；向属于当前父 session、block 未关闭且 Pi 仍运行的 agent 排队 follow-up，返回 `status:"queued"` 和新的 `request` ID；保留原文，忙碌时不打断当前 turn |
+| `rex_tasks` | 可选 `id` 精确查询所属任务，省略则列出全部，始终返回数组；包含任务、进程、block 状态和实际 window，检查失败显示 unverified 与原因；agent 行包含 `followups` 数组，列出未报告请求的 `request,state,queuedAt,preview`，状态为 `unread`、`unconfirmed` 或 `read`，shell/BTW 无此字段 |
+| `rex_control` | `id,action`；`focus`、`interrupt`、`close`；实际关闭 agent 时返回同结构的 `discarded`，无未报告请求则为空数组 |
 
-在 Rex 或 Tern 中仅 `subagent`、`bg_run` 与 `rex_finish` 默认直接暴露给模型，并通过 Pi 的 `promptSnippet` / `promptGuidelines` 写入精简提示（明确引导长耗时、需长 timeout 或后台化的命令改用 `bg_run` 而非 `bash`）。`btw` 与低频诊断/日志/控制工具使用 Pi 的 deferred 按需发现机制；没有启用 `tool_search` 或 `codemode` 的配置，在有待处理任务时才直接暴露必要控制工具。在非 Rex/Tern 终端启动时，不注册任何工具或斜杠命令；如果恢复了带有历史 Rex/Tern 任务记录的会话，未送达的结果仍会自动回传，并仅按需动态加载只读的 `rex_tasks` 与 `bg_logs`（切回普通会话后自动以 `exposure: "hidden"` 隐藏）。不修改 Pi 原生工具。
+在 Rex 或 Tern 中仅 `subagent`、`bg_run` 与 `rex_finish` 默认直接暴露给模型，并通过 Pi 的 `promptSnippet` / `promptGuidelines` 写入精简提示（明确引导长耗时、需长 timeout 或后台化的命令改用 `bg_run` 而非 `bash`）。`btw`、`rex_followup` 与低频诊断/日志/控制工具使用 Pi 的 deferred 按需发现机制；没有启用 `tool_search` 或 `codemode` 的配置，在有待处理任务时才直接暴露必要控制工具。在非 Rex/Tern 终端启动时，不注册任何工具或斜杠命令；如果恢复了带有历史 Rex/Tern 任务记录的会话，未送达的结果仍会自动回传，并仅按需动态加载只读的 `rex_tasks` 与 `bg_logs`（切回普通会话后自动以 `exposure: "hidden"` 隐藏）。不修改 Pi 原生工具。
 
 `fork:false` 不传父上下文。`interrupt` 对 Pi 发送 Escape，仅中断当前 turn；子 agent 与 BTW 均保持交互会话。停止 shell 用 `bg_kill` 或 `close`。控制操作只接受本父 session 登记的完整任务 UUID，不接受任意 Rex block ID。
 
-失败或中断的任务保留以便诊断、继续交互；检查结果后，如需关闭，显式调用 `rex_control({id, action: "close"})`。`rex_finish` 仍仅用于 completed 且 idle/已退出的任务；拒绝时会说明当前任务和进程状态，以及显式关闭方式。
+失败或中断的任务保留以便诊断、继续交互；检查结果后，如需关闭，显式调用 `rex_control({id, action: "close"})`。`rex_finish` 仍仅用于 completed 且 idle/已退出的任务，agent 还不能有未报告 follow-up；拒绝时会说明阻塞原因和显式关闭方式。
 
 任务浮层的 Esc 每次返回一层：详情/错误 → 任务菜单 → 任务列表 → 关闭。重复调用 `/rex-tasks` 不会叠加任务管理器。
 
