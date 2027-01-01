@@ -35,19 +35,21 @@ function deriveFollowups(inputs, tracking, reported) {
   }));
 }
 
-export async function unreportedFollowups(dir) {
+async function readInputs(dir) {
   const files = (await readdir(dir)).filter(file => /^input-.*\.json$/.test(file));
-  if (!files.length) return [];
-  const inputs = await Promise.all(files.map(file => readJson(join(dir, file))));
+  return Promise.all(files.map(file => readJson(join(dir, file))));
+}
+
+export async function unreportedFollowups(dir) {
+  const inputs = await readInputs(dir);
+  if (!inputs.length) return [];
   inputs.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const [tracking, reported] = await Promise.all([readFollowupTracking(dir), reportedRequests(dir)]);
   return deriveFollowups(inputs, tracking, reported);
 }
 
 export async function writeInput(dir, text) {
-  const files = (await readdir(dir)).filter(file => /^input-.*\.json$/.test(file));
-  const inputs = await Promise.all(files.map(file => readJson(join(dir, file))));
-  const stamps = inputs.map(input => Date.parse(input?.createdAt)).filter(Number.isFinite);
+  const stamps = (await readInputs(dir)).map(input => Date.parse(input?.createdAt)).filter(Number.isFinite);
   const last = stamps.length ? stamps.reduce((max, stamp) => Math.max(max, stamp)) : 0;
   const id = randomUUID();
   await atomicJson(join(dir, `input-${id}.json`), { id, text, createdAt: new Date(Math.max(Date.now(), last + 1)).toISOString() });

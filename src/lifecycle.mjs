@@ -87,8 +87,7 @@ export function observeLifecycles({ client, root, signal, onChange, onError = ()
       }
     } catch (error) {
       if (!valid()) return;
-      if (missingBlock(error, run)) await save(run, { closed: true });
-      else { reconnect(state, error); }
+      reconnect(state, error);
     }
     if (observation?.closed) await save(run, observation);
   }

@@ -243,6 +243,15 @@ test('missing block recovery requires exact identity; transport failure leaves t
   assert.equal(h.errors.length, 1);
 });
 
+test('observer records a removed block found by its probe', async t => {
+  const f = await fixture(t);
+  const h = observer(t, f, async run => { throw Object.assign(new Error('missing'),
+    { code: 'REX_BLOCK_NOT_FOUND', block: run.block, rexSession: run.rexSession }); });
+  h.monitor.update([f.run]); h.streams[0].onReady(); await h.monitor.drained();
+  assert.equal((await f.get('run')).closed, true); assert.equal((await f.get('exit')).unknown, true);
+  assert.deepEqual(h.errors, []); assert.equal(h.streams[0].stopped, false);
+});
+
 test('layout retires a missing direct Pi without an exit file and can launch again', async t => {
   const f = await fixture(t, { layout: { role: 'agents', page: 1, window: 'window:old' } });
   const client = { inspect: async run => { throw Object.assign(new Error('missing'),

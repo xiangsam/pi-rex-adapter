@@ -332,6 +332,24 @@ test('exited completed handoff offers finish but not follow-up', async t => {
   assert.match(content, /rex_finish/); assert.doesNotMatch(content, /rex_followup/);
 });
 
+for (const status of ['failed', 'interrupted']) test(`exited ${status} handoff names no tool`, async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent', status);
+  await atomicJson(join(run.dir, 'exit.json'), { code: 0 });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status, text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /REPORT BODY/); assert.doesNotMatch(content, /rex_finish|rex_followup/);
+});
+
+for (const status of ['completed', 'failed']) test(`closed agent ${status} handoff names no tool`, async t => {
+  const h = await fixture(t), run = await task(h.root, 'agent', status);
+  await atomicJson(join(run.dir, 'run.json'), { ...run, closed: true });
+  await atomicJson(join(run.dir, 'turn-one.json'), { status, text: 'REPORT BODY' });
+  await h.events.session_start({}, h.ctx);
+  const content = h.boundary().entries[0].content;
+  assert.match(content, /REPORT BODY/); assert.doesNotMatch(content, /rex_finish|rex_followup/);
+});
+
 for (const requests of [undefined, []]) test(`empty requests add no line (${String(requests)})`, async t => {
   const h = await fixture(t), run = await task(h.root, 'agent');
   await atomicJson(join(run.dir, 'turn-one.json'), { status: 'completed', text: 'REPORT BODY', requests });
