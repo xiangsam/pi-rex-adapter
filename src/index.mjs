@@ -3,7 +3,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Rex, rexExecutable, piExecutable, detectHost, atomicJson, readJson, listRuns, prepareRun,
-  contextSnapshot, cleanupForkSession, tailFile, runStatus, runStates } from './core.mjs';
+  contextSnapshot, cleanupForkSession, tailFile, runStatus, runStates, resolveSubagentPromptControls } from './core.mjs';
 import { Tern, ternExecutable } from './tern.mjs';
 import { offerEnvironment } from './environment.mjs';
 
@@ -353,6 +353,7 @@ export default function adapter(pi, dependencies = {}) {
     if (active.has(name)) throw new Error(`Launch already in progress: ${name}`);
     active.add(name);
     try {
+      const controls = kind === 'agent' ? await resolveSubagentPromptControls(params, ctx.cwd) : undefined;
       const client = await rex(host.backend);
       const parent = host.session
         ? { session: host.session, block: host.block }
@@ -376,6 +377,7 @@ export default function adapter(pi, dependencies = {}) {
         ...(btwConfig?.tools ? { tools: btwConfig.tools } : {}),
         ...(btwConfig?.mcp === false ? { noMcp: true } : {}),
         configCwd: ctx.cwd,
+        ...controls?.settings,
       };
       options.layout = await choosePlacement(launchRoot, client, options, signal, config.panesPerTab);
       signal.throwIfAborted();
@@ -385,7 +387,7 @@ export default function adapter(pi, dependencies = {}) {
       const context = kind === 'agent' && params.fork !== false
         ? contextSnapshot(ctx.sessionManager.getBranch())
         : '';
-      const run = await prepareRun(launchRoot, options, context, fork);
+      const run = await prepareRun(launchRoot, options, context, fork, controls?.prompts);
       let requested = false, offer;
       try {
         signal.throwIfAborted();

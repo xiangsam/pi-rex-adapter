@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { access, mkdir, readFile, rename, rm, writeFile, readdir, open, stat } from 'node:fs/promises';
 import { accessSync, constants, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export async function atomicJson(path, value) {
@@ -330,7 +330,40 @@ export async function cleanupForkSession(run) {
   catch { return false; }
 }
 
-export async function prepareRun(root, options, context, fork) {
+export async function resolveSubagentPromptControls(params, parentCwd) {
+  const names = ['systemPrompt', 'systemPromptFile', 'appendSystemPrompt', 'appendSystemPromptFile'];
+  for (const name of names) {
+    if (params[name] !== undefined && typeof params[name] !== 'string') throw new Error(`${name} must be a string`);
+  }
+  if (params.contextFiles !== undefined && typeof params.contextFiles !== 'boolean') throw new Error('contextFiles must be a boolean');
+  for (const name of names) {
+    if (params[name] !== undefined && params[name].trim() === '') throw new Error(`${name} must not be blank`);
+  }
+  if (params.systemPrompt !== undefined && params.systemPromptFile !== undefined) throw new Error('systemPrompt must not be combined with systemPromptFile');
+  if (params.appendSystemPrompt !== undefined && params.appendSystemPromptFile !== undefined) throw new Error('appendSystemPrompt must not be combined with appendSystemPromptFile');
+
+  const prompts = { replace: params.systemPrompt, append: params.appendSystemPrompt };
+  for (const [name, slot] of [['systemPromptFile', 'replace'], ['appendSystemPromptFile', 'append']]) {
+    if (params[name] === undefined) continue;
+    const path = resolve(parentCwd, params[name]);
+    let bytes;
+    try {
+      if (!(await stat(path)).isFile()) throw Object.assign(new Error('not a file'), { code: 'not a file' });
+      bytes = await readFile(path);
+    } catch (error) {
+      throw new Error(`${name} must name a readable file: ${path} (${error.code})`);
+    }
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+    catch { throw new Error(`${name} must name a UTF-8 text file: ${path}`); }
+    if (text.trim() === '') throw new Error(`${name} must name a file with nonblank content: ${path}`);
+    prompts[slot] = text;
+  }
+  const settings = params.contextFiles === false ? { noContextFiles: true } : {};
+  return { settings, prompts };
+}
+
+export async function prepareRun(root, options, context, fork, prompts) {
   const id = randomUUID();
   const dir = join(root, id);
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -347,6 +380,14 @@ export async function prepareRun(root, options, context, fork) {
       run.forkedLeafId = forked.leafId;
       run.forkedEntryCount = forked.entryCount;
     }
+  }
+  if (prompts?.replace !== undefined) {
+    run.systemPromptReplaceFile = join(dir, 'system-prompt-replace.md');
+    await writeFile(run.systemPromptReplaceFile, prompts.replace, { mode: 0o600 });
+  }
+  if (prompts?.replace !== undefined || prompts?.append !== undefined) {
+    run.systemPromptAppendFile = join(dir, 'system-prompt-append.md');
+    await writeFile(run.systemPromptAppendFile, prompts.append ?? '', { mode: 0o600 });
   }
   await atomicJson(join(dir, 'run.json'), run);
   const fallbackContext = !run.sessionForked ? (context || (fork ? contextSnapshot(fork.branch) : '')) : '';
@@ -371,6 +412,9 @@ export function piArgs(run, extension) {
   // Trust project-local files for delegated and BTW runs without persisting approval.
   if (run.kind === 'agent' || run.kind === 'btw') args.push('--approve');
   if (run.kind === 'btw' && run.systemPromptFile) args.push('--append-system-prompt', run.systemPromptFile);
+  if (run.systemPromptReplaceFile) args.push('--system-prompt', run.systemPromptReplaceFile);
+  if (run.systemPromptAppendFile) args.push('--append-system-prompt', run.systemPromptAppendFile);
+  if (run.noContextFiles) args.push('--no-context-files');
   if (run.model) args.push('--model', run.model);
   if (run.thinking) args.push('--thinking', run.thinking);
   if (run.tools) args.push('--tools', run.tools);
